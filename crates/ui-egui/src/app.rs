@@ -7,8 +7,8 @@ use super::state::{AfterSave, NoticeKind, OpenWindow, PendingSave, SaveAnswer, S
 use super::updates_ui;
 use super::{
     CellRef, HashMap, INTERFACE_SCALE_MAX, INTERFACE_SCALE_MIN, Json, Notice, Perf, RangeRef, Session, SheetApp, UiRequest, UiState, backstage,
-    clamp_interface_scale, clean_error, control, desktop_theme, dialogs, editor, floating_pictures, formula_bar, formula_locale, grid, i18n, json,
-    keytips, macro_ui, panes, pivot_pane, printing, ribbon, tabs, text_box, theme, widgets,
+    clamp_interface_scale, clean_error, control, desktop_theme, dialogs, editor, file_sidebar, floating_pictures, formula_bar, formula_locale, grid,
+    i18n, json, keytips, macro_ui, panes, pivot_pane, printing, ribbon, tabs, text_box, theme, widgets,
 };
 
 mod clipboard;
@@ -39,6 +39,7 @@ impl SheetApp {
             backstage: None,
             message: None,
             toast: None,
+            file_list: file_sidebar::FileList::default(),
             notice: None,
             services,
             printing: Default::default(),
@@ -106,6 +107,7 @@ impl SheetApp {
             ui_window: None,
             parked: HashMap::new(),
             native_windows: false,
+            new_native_windows: Vec::new(),
             arrange_windows: None,
             #[cfg(not(target_arch = "wasm32"))]
             updates_rt: Default::default(),
@@ -168,6 +170,14 @@ impl SheetApp {
         updates_ui::tick(self, ctx);
         // Files read asynchronously (web file picker, dropped files).
         self.poll_async_opens();
+        // Keep memory.yaml in step with files opened/closed by any route (menu, drop, script,
+        // control channel or the list itself).
+        self.sync_file_memory();
+        // Without native windows (tests, web, embedded hosts) there is no window for a new
+        // engine window to take over; the flags would only pile up.
+        if !self.native_windows {
+            self.new_native_windows.clear();
+        }
         self.autosave(ctx);
         self.update_title(ctx);
         self.request_hidden_paint(ctx);
@@ -261,9 +271,15 @@ impl SheetApp {
             if self.session.prefs.formula_bar || self.editor.as_ref().is_some_and(|e| e.python) {
                 formula_bar::show(self, ui);
             }
+            // The status bar runs the whole width of the window, under the file list too, so the
+            // file name and its directory have the room they need.
             if self.ui.status_bar {
                 tabs::status_bar(self, ui);
             }
+            // The open-file/history list sits to the left of the sheet, under the formula bar and
+            // above the status bar. It draws nothing unless the desktop shell attached
+            // memory.yaml/setting.yaml (see file_sidebar).
+            crate::file_sidebar::show(self, ui);
             tabs::sheet_tabs(self, ui);
             pivot_pane::show(self, ui);
             panes::show(self, ui);

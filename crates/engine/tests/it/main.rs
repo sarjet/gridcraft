@@ -36,6 +36,7 @@ mod recently_used;
 mod region_dates;
 mod region_loading;
 mod row_autofit;
+mod same_file_open;
 mod saved_formula_values;
 mod sheet_copy_spill;
 mod sheet_name_quoting;

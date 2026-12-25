@@ -1,0 +1,1226 @@
+//! The left file list: open workbooks above, file history below.
+//!
+//! The list is part of the sheet window (not the File tab): a workbook that has a file gets a row
+//! at the top, and closing it puts it in the history. History is kept in `memory.yaml` beside the
+//! executable; the row formats are read from `setting.yaml` in the same folder. Both files are
+//! owned by the desktop shell: [`SheetApp::attach_file_memory`] is called only by a normal desktop
+//! start (never by tests, embedded hosts or the web), so an unattached app draws no sidebar and
+//! leaves no files behind.
+//!
+//! Each item is two lines of one control: the file name, and in gray below it the bracketed
+//! directory (`abc.xlsx` / `[c:\abc\def]`). Items whose files share a directory are adjacent.
+//! Clicking an item opens it in the window it was clicked in (an already-open workbook comes
+//! forward instead); the small window-with-plus button left of the close icon opens the file in a
+//! new window. Closing a dirty workbook asks to save, as File › Close does.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use egui::{Align, Align2, Color32, CursorIcon, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use serde_json::{Value as Json, json};
+
+use crate::SheetApp;
+use crate::file_memory::{self, Dock, Formats, Memory};
+use crate::icons::{self, Icon};
+use crate::theme::{self, Tokens};
+
+/// Default width of the sidebar. Dragging its edge has no upper limit: the panel may grow up to
+/// the whole window, as any other resizable panel.
+const WIDTH: f32 = 280.0;
+const ROW_H: f32 = 46.0;
+const BTN: f32 = 26.0;
+const BTN_GAP: f32 = 2.0;
+const PAD_X: f32 = 8.0;
+const DIR_INDENT: f32 = 10.0;
+const COLLAPSED_W: f32 = 30.0;
+
+/// One open workbook, in the order it is listed: grouped by directory. A workbook that has no
+/// file yet is listed by its title and has no `path` or directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenEntry {
+    pub doc: u64,
+    pub path: Option<String>,
+    /// The row's full one-line text from `local.opened` (also its accessible name and tooltip).
+    pub label: String,
+    /// First line: the file name.
+    pub name: String,
+    /// Second line in gray: the bracketed directory, when the format shows one.
+    pub dir: Option<String>,
+    pub active: bool,
+    pub dirty: bool,
+}
+
+/// One history item. History rows whose path is currently open are left out so a workbook never
+/// appears in both lists ("same path stays one").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub path: String,
+    pub label: String,
+    pub name: String,
+    pub dir: Option<String>,
+}
+
+/// One pinned favourite file, formatted with `setting.yaml`'s `local.favourite` name/dir
+/// templates. Favourites are pinned below the history section, in the order they were added.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FavouriteEntry {
+    pub path: String,
+    pub label: String,
+    pub name: String,
+    pub dir: Option<String>,
+}
+
+/// The status bar preview: the item's formatted name, its directory (when it has one) and the
+/// full path for the tooltip (none for a workbook without a file yet).
+type Preview = (String, Option<String>, Option<String>);
+
+/// The file list's persistent and transient state. Shared by all workbook windows.
+#[derive(Default)]
+pub struct FileList {
+    /// The executable folder holding `memory.yaml` and `setting.yaml`; `None` leaves the pane off.
+    dir: Option<PathBuf>,
+    /// Closed files, most recent first. Stored in `memory.yaml`; open paths are kept out so a
+    /// workbook is in one list only. At exit the open files join it for the next launch.
+    history: Vec<String>,
+    formats: Formats,
+    /// The pinned favourite files (memory.yaml's `favourite` list), in the order they were added;
+    /// a newly starred file goes at the end. Shown below History.
+    favourite: Vec<String>,
+    /// The documents the last sync saw, so change of path (Save As) and closes are noticed.
+    seen: HashMap<u64, Option<String>>,
+    /// What the status bar shows: the file name left of Ready and the bracketed directory right of
+    /// it, for the hovered row or the active workbook. Set each time the panel is drawn.
+    pub(crate) hint_name: Option<String>,
+    pub(crate) hint_dir: Option<String>,
+    pub(crate) hint_path: Option<String>,
+    /// A settings/memory read or write failure worth telling the person about.
+    error: Option<String>,
+    /// The pane is tucked away into its small expander strip.
+    collapsed: bool,
+    /// Each row's rectangle in the pane's last draw and what it shows in the status bar, so the
+    /// status bar (which runs across the window and is drawn before the pane) can preview the row
+    /// under the pointer.
+    row_previews: Vec<(Rect, Preview)>,
+    /// The pane's rectangle in its last draw (the list or the collapsed strip): where
+    /// `local.display.filespace.hidetime` watches for the pointer, and where a hover opens a
+    /// collapsed pane again.
+    pane_rect: Option<Rect>,
+    /// The last monotonic time (ms) the pointer was inside the pane, or the time the auto-hide
+    /// countdown started; `None` while no countdown runs.
+    pointer_inside_at: Option<f64>,
+    /// The file list's width: loaded from `memory.yaml`'s `filespace.width` and kept up to date
+    /// while the pane is dragged. `width_changed_at` is when it last changed and a save is due.
+    width: f32,
+    width_changed_at: Option<f64>,
+    /// The text of `setting.yaml` / `memory.yaml` the formats and memory were last read from, so
+    /// the reload poll can tell an edit from what is already in effect.
+    settings_seen: Option<String>,
+    memory_seen: Option<String>,
+    /// When the two files were last looked at (monotonic ms), for the reload poll.
+    config_checked_at: f64,
+}
+
+impl FileList {
+    pub fn attached(&self) -> bool {
+        self.dir.is_some()
+    }
+
+    pub fn formats(&self) -> &Formats {
+        &self.formats
+    }
+
+    pub fn history(&self) -> &[String] {
+        &self.history
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn collapsed(&self) -> bool {
+        self.collapsed
+    }
+
+    /// The file name shown left of Ready during the last frame.
+    pub fn hint_name(&self) -> Option<&str> {
+        self.hint_name.as_deref()
+    }
+
+    /// The bracketed directory shown right of Ready during the last frame.
+    pub fn hint_dir(&self) -> Option<&str> {
+        self.hint_dir.as_deref()
+    }
+
+    /// The full path behind the status bar preview.
+    pub fn hint_path(&self) -> Option<&str> {
+        self.hint_path.as_deref()
+    }
+}
+
+impl SheetApp {
+    /// Starts showing the left file list and loads `setting.yaml` and `memory.yaml` from `dir`.
+    /// Missing files are created with the defaults, so the desktop run has a usable settings file
+    /// to edit. Call only from a normal desktop start (`GRIDCRAFT_NO_PREFS` leaves it detached).
+    pub fn attach_file_memory(&mut self, dir: PathBuf) {
+        let mut error = None;
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            error = Some(format!("Could not create the file-list folder {}: {e}", dir.display()));
+        }
+        let settings_path = dir.join("setting.yaml");
+        let (formats, settings_seen) = match std::fs::read_to_string(&settings_path) {
+            Ok(text) => (file_memory::parse_settings(&text), Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let text = file_memory::default_settings_yaml();
+                if let Err(e) = std::fs::write(&settings_path, &text) {
+                    error = Some(format!("Could not create {}: {e}", settings_path.display()));
+                }
+                (Formats::default(), Some(text))
+            }
+            Err(e) => {
+                error = Some(format!("Could not read {}: {e}", settings_path.display()));
+                (Formats::default(), None)
+            }
+        };
+        let memory_path = dir.join("memory.yaml");
+        let (memory, memory_seen) = match std::fs::read_to_string(&memory_path) {
+            Ok(text) => {
+                let parsed = file_memory::parse_memory(&text);
+                // memory.yaml is the app's own file: write it back canonically when the text on
+                // disk differs (an older file with more than MAX_HISTORY entries is cut to five
+                // here, right at startup).
+                let canonical = file_memory::render_memory(&parsed);
+                let on_disk = if canonical != text {
+                    if let Err(e) = std::fs::write(&memory_path, &canonical) {
+                        error = Some(format!("Could not save {}: {e}", memory_path.display()));
+                    }
+                    canonical
+                } else {
+                    text
+                };
+                (parsed, Some(on_disk))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let text = file_memory::render_memory(&Memory::default());
+                if let Err(e) = std::fs::write(&memory_path, &text) {
+                    error = Some(format!("Could not create {}: {e}", memory_path.display()));
+                }
+                (Memory::default(), Some(text))
+            }
+            Err(e) => {
+                error = Some(format!("Could not read {}: {e}", memory_path.display()));
+                (Memory::default(), None)
+            }
+        };
+        // Favourites are remembered in memory.yaml (`favourite`); the list's width in
+        // `filespace.width`; the formats and display settings stay in setting.yaml.
+        let width = memory.filespace_width.map(|w| w as f32).unwrap_or(WIDTH);
+        self.file_list = FileList {
+            dir: Some(dir),
+            history: memory.history,
+            formats,
+            favourite: memory.favourite,
+            width,
+            seen: HashMap::new(),
+            error,
+            settings_seen,
+            memory_seen,
+            config_checked_at: crate::monotonic_ms(),
+            ..FileList::default()
+        };
+        self.sync_file_memory();
+    }
+
+    /// Writes the history to `memory.yaml` beside the executable. Safe to call when unattached.
+    pub fn save_file_memory(&self) {
+        // On the way out, open workbooks become history for the next launch. They stay out of
+        // the in-memory list while the app runs, so the pane and memory.yaml agree.
+        let mut history = self.file_list.history.clone();
+        let mut open = self.file_open_entries();
+        // Keep the active file first, then the others in opening order.
+        open.sort_by_key(|e| !e.active);
+        for e in open.iter().rev() {
+            if let Some(path) = &e.path {
+                file_memory::remember(&mut history, path);
+            }
+        }
+        let memory = Memory { history, favourite: self.file_list.favourite.clone(), filespace_width: self.memory_width() };
+        if let Err(e) = self.store_memory(&memory) {
+            log::warn!("file list: {e}");
+        }
+    }
+
+    /// Reads `setting.yaml` beside the executable again, so an edit (a row template, or
+    /// `local.display.warning-mdi`) takes effect the next time a file is opened, without a
+    /// restart. Safe to call when unattached; a read failure keeps the current formats.
+    pub fn reload_file_memory_settings(&mut self) {
+        let Some(dir) = &self.file_list.dir else { return };
+        let path = dir.join("setting.yaml");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                self.file_list.settings_seen = Some(text.clone());
+                self.apply_settings_text(&text);
+            }
+            Err(e) => self.file_list.error = Some(format!("Could not read {}: {e}", path.display())),
+        }
+    }
+
+    /// Applies settings parsed from `text`: the row templates, the warning box flag and the file
+    /// list's dock / auto-hide. A dock change makes the old pane rectangle stale — the strip now
+    /// lives on the other edge — so the pointer tracking starts afresh.
+    fn apply_settings_text(&mut self, text: &str) {
+        let formats = file_memory::parse_settings(text);
+        if formats.filespace.dock != self.file_list.formats.filespace.dock {
+            self.file_list.pane_rect = None;
+            self.file_list.pointer_inside_at = None;
+            self.file_list.width_changed_at = None;
+        }
+        self.file_list.formats = formats;
+    }
+
+    /// Looks at `setting.yaml` and `memory.yaml` and applies edits made since the last look, so a
+    /// changed template, display flag, dock/hidetime, history, favourite list or remembered width
+    /// takes effect without opening a file or restarting. Called from the file list's draw a few
+    /// times a second (`ui` is the ui the pane is drawn in, used to reset the size egui saved for
+    /// the pane when a width edited into memory.yaml has to move it). Our own memory.yaml writes
+    /// equal the state in memory and change nothing here.
+    pub(crate) fn poll_file_config(&mut self, ui: &egui::Ui) {
+        let Some(dir) = self.file_list.dir.clone() else { return };
+        let settings_path = dir.join("setting.yaml");
+        if let Ok(text) = std::fs::read_to_string(&settings_path)
+            && self.file_list.settings_seen.as_deref() != Some(text.as_str())
+        {
+            self.file_list.settings_seen = Some(text.clone());
+            let old_dock = self.file_list.formats.filespace.dock;
+            self.apply_settings_text(&text);
+            if self.file_list.formats.filespace.dock != old_dock {
+                // The pane moved to the other side: let its size come from the remembered width
+                // instead of the old side's saved panel size.
+                self.forget_panel_sizes(ui);
+            }
+        }
+        let memory_path = dir.join("memory.yaml");
+        if let Ok(text) = std::fs::read_to_string(&memory_path)
+            && self.file_list.memory_seen.as_deref() != Some(text.as_str())
+        {
+            self.file_list.memory_seen = Some(text.clone());
+            let memory = file_memory::parse_memory(&text);
+            self.file_list.history = memory.history;
+            self.file_list.favourite = memory.favourite;
+            // A width edited in the file resizes the pane; our own writes always store the rounded
+            // width that is in effect, so they never move it.
+            if let Some(width) = memory.filespace_width
+                && self.memory_width() != Some(width)
+            {
+                self.apply_filespace_width(width as f32, ui);
+            }
+        }
+    }
+
+    /// Forgets the panel sizes egui remembers for the file list (both dock sides, the expanded
+    /// list and the folded strip), so the next draw starts from `file_list.width`.
+    fn forget_panel_sizes(&self, ui: &egui::Ui) {
+        let ctx = ui.ctx();
+        for dock_right in [false, true] {
+            for salt in ["gridcraft_file_list", "gridcraft_file_list_collapsed"] {
+                let id = ui.make_persistent_id((salt, dock_right));
+                ctx.data_mut(|data| data.remove::<egui::PanelState>(id));
+            }
+        }
+    }
+
+    /// Sets the pane to `width` (a width edited into memory.yaml): forgets the size egui saved for
+    /// the pane so the next draw lays it out at `width`, and cancels any pending width save that
+    /// would put the old width back.
+    fn apply_filespace_width(&mut self, width: f32, ui: &egui::Ui) {
+        self.forget_panel_sizes(ui);
+        self.file_list.width = width;
+        self.file_list.width_changed_at = None;
+        ui.ctx().request_repaint();
+    }
+
+    /// Rebuilds the history from the session: files that closed or were renamed away join the
+    /// front of history, while open files (including a Save As destination) leave it. Persists
+    /// only on change; open files join history when [`SheetApp::save_file_memory`] runs on exit.
+    pub(crate) fn sync_file_memory(&mut self) {
+        if !self.file_list.attached() {
+            return;
+        }
+        let current: Vec<(u64, Option<String>)> = self.session.documents().iter().map(|d| (d.uid, d.path.clone())).collect();
+        let old = std::mem::take(&mut self.file_list.seen);
+        let before = self.file_list.history.clone();
+        // A document that closed or was Save As'd away leaves its old path in history.
+        for (uid, old_path) in &old {
+            let Some(old_path) = old_path else { continue };
+            let still_there = current.iter().any(|(id, p)| id == uid && p.as_deref() == Some(old_path.as_str()));
+            if !still_there {
+                file_memory::remember(&mut self.file_list.history, old_path);
+            }
+        }
+        // An open workbook (or the destination of a Save As) is not history: the open list owns
+        // it. Forgetting every open path also repairs a memory.yaml that listed one.
+        for (_, path) in &current {
+            if let Some(path) = path {
+                file_memory::forget(&mut self.file_list.history, path);
+            }
+        }
+        self.file_list.seen = current.into_iter().collect();
+        if self.file_list.history != before
+            && let Err(e) = self.persist_file_memory()
+        {
+            self.file_list.error = Some(e);
+        }
+    }
+
+    /// The file list's width as memory.yaml stores it (whole points).
+    fn memory_width(&self) -> Option<u32> {
+        Some(self.file_list.width.round().clamp(80.0, 8000.0) as u32)
+    }
+
+    /// Writes the whole remembered state (history, favourites, width) to memory.yaml. Safe to
+    /// call when unattached.
+    fn store_memory(&self, memory: &Memory) -> Result<(), String> {
+        let Some(dir) = &self.file_list.dir else { return Ok(()) };
+        std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+        std::fs::write(dir.join("memory.yaml"), file_memory::render_memory(memory))
+            .map_err(|e| format!("could not save {}: {e}", dir.join("memory.yaml").display()))
+    }
+
+    /// Writes the remembered state as it is now. Safe to call when unattached.
+    fn persist_file_memory(&self) -> Result<(), String> {
+        let memory =
+            Memory { history: self.file_list.history.clone(), favourite: self.file_list.favourite.clone(), filespace_width: self.memory_width() };
+        self.store_memory(&memory)
+    }
+
+    /// The open workbooks, one row per workbook, grouped by directory so files in the same folder
+    /// are adjacent (groups in the order of their first entry, files in document order). A
+    /// workbook without a file yet is listed by its title, in its own group and without a
+    /// directory line. The active workbook wins when two documents somehow share a path.
+    pub fn file_open_entries(&self) -> Vec<OpenEntry> {
+        let active = self.session.active().map(|d| d.uid);
+        let mut out: Vec<OpenEntry> = Vec::new();
+        let mut at: HashMap<String, usize> = HashMap::new();
+        let format = &self.file_list.formats.opened;
+        for doc in self.session.documents() {
+            let (key, path, name, dir, label) = match &doc.path {
+                Some(path) => {
+                    let (name, dir) = format.lines(path);
+                    (file_memory::path_key(path), Some(path.clone()), name, dir, format.label(path))
+                }
+                None => {
+                    let name = doc.display_title();
+                    (format!("\u{0}untitled-{}", doc.uid), None, name.clone(), None, name)
+                }
+            };
+            let entry = OpenEntry { doc: doc.uid, path, label, name, dir, active: active == Some(doc.uid), dirty: doc.is_dirty() };
+            if let Some(&i) = at.get(&key) {
+                if entry.active {
+                    out[i] = entry;
+                }
+            } else {
+                at.insert(key, out.len());
+                out.push(entry);
+            }
+        }
+        group_by_directory(out, |e| match &e.path {
+            Some(path) => directory_key(path),
+            None => format!("\u{0}untitled-{}", e.doc),
+        })
+    }
+
+    /// The history rows shown in the pane: most recent first, one per path, leaving out paths
+    /// that are open now (they are in the open list above), grouped by directory.
+    pub fn file_history_entries(&self) -> Vec<HistoryEntry> {
+        let open: HashSet<String> = self.session.documents().iter().filter_map(|d| d.path.as_deref()).map(file_memory::path_key).collect();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let format = &self.file_list.formats.history;
+        for path in &self.file_list.history {
+            let key = file_memory::path_key(path);
+            if open.contains(&key) || !seen.insert(key) {
+                continue;
+            }
+            let (name, dir) = format.lines(path);
+            out.push(HistoryEntry { path: path.clone(), label: format.label(path), name, dir });
+        }
+        group_by_directory(out, |e| directory_key(&e.path))
+    }
+
+    /// The pinned favourite rows at the bottom of the pane: memory.yaml's `favourite` list in
+    /// the order the files were starred (a newly starred file goes at the end), formatted with
+    /// setting.yaml's `local.favourite` name/dir templates. Favourites stay listed even when the
+    /// same file is open or in the history above.
+    pub fn file_favourite_entries(&self) -> Vec<FavouriteEntry> {
+        let format = &self.file_list.formats.favourite;
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for path in &self.file_list.favourite {
+            if !seen.insert(file_memory::path_key(path)) {
+                continue;
+            }
+            let (name, dir) = format.lines(path);
+            out.push(FavouriteEntry { label: format.label(path), path: path.clone(), name, dir });
+        }
+        out
+    }
+
+    /// Whether `path` (under any spelling) is a favourite.
+    pub fn file_list_is_favourite(&self, path: &str) -> bool {
+        let key = file_memory::path_key(path);
+        self.file_list.favourite.iter().any(|entry| file_memory::path_key(entry) == key)
+    }
+
+    /// Stars `path`: appends it to the end of the favourite list and writes memory.yaml. A path
+    /// already there (any spelling) or an empty path changes nothing.
+    pub fn file_list_add_favourite(&mut self, path: &str) -> Json {
+        if file_memory::remember_favourite(&mut self.file_list.favourite, path)
+            && let Err(e) = self.persist_file_memory()
+        {
+            self.file_list.error = Some(e);
+        }
+        self.file_list_json()
+    }
+
+    /// Takes `path` (under any spelling) out of the favourite list and writes memory.yaml.
+    pub fn file_list_remove_favourite(&mut self, path: &str) -> Json {
+        if file_memory::forget_favourite(&mut self.file_list.favourite, path)
+            && let Err(e) = self.persist_file_memory()
+        {
+            self.file_list.error = Some(e);
+        }
+        self.file_list_json()
+    }
+
+    /// The active open workbook's formatted name and directory for the status bar, plus its path
+    /// for the tooltip. `None` with nothing open.
+    fn file_list_preview(&self) -> Option<Preview> {
+        let entry = self.file_open_entries().into_iter().find(|e| e.active)?;
+        Some(preview_of_entry(&entry.name, entry.dir.as_deref(), entry.path.as_deref()))
+    }
+
+    /// What the status bar previews this frame: the row under the pointer (from the pane's last
+    /// draw, since the status bar is drawn before the pane), else the active workbook.
+    pub(crate) fn file_list_status_preview(&self, ctx: &egui::Context) -> Option<Preview> {
+        if self.file_list.attached()
+            && !self.file_list.collapsed
+            && let Some(pos) = ctx.pointer_hover_pos()
+            && let Some((_, preview)) = self.file_list.row_previews.iter().find(|(rect, _)| rect.contains(pos))
+        {
+            return Some(preview.clone());
+        }
+        self.file_list_preview()
+    }
+
+    /// Switches to an open row's workbook (its existing window comes forward).
+    pub fn file_list_activate(&mut self, doc: u64) -> Result<(), String> {
+        self.run("window.activate", json!({"doc": doc}))?;
+        self.sync_file_memory();
+        Ok(())
+    }
+
+    /// A history row's default action: open the file in the window it was clicked in. An
+    /// already-open workbook comes forward; otherwise the file opens there and the window shows
+    /// it. The workbook that window showed stays open — listed under Open files, with its edits,
+    /// sheet, selection and scroll position as they were — and is not moved to History.
+    pub fn file_list_open_in_current(&mut self, path: &str) -> Result<(), String> {
+        let key = file_memory::path_key(path);
+        if let Some(doc) = self.session.documents().iter().find(|d| d.path.as_deref().is_some_and(|p| file_memory::path_key(p) == key)) {
+            return self.file_list_activate(doc.uid);
+        }
+        match self.open_path_result(path) {
+            Ok(_) => {
+                self.after_engine();
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The new-window button of an item: the file gets a window of its own, while the window in
+    /// use keeps showing what it showed. An open workbook gets another window on itself; a
+    /// history file opens in a new window (it becomes an open workbook too, so the two are listed
+    /// under Open files and the window in use keeps its workbook, edits included).
+    pub fn file_list_open_in_new_window(&mut self, path: &str) -> Result<(), String> {
+        let key = file_memory::path_key(path);
+        if let Some(doc) = self.session.documents().iter().find(|d| d.path.as_deref().is_some_and(|p| file_memory::path_key(p) == key)) {
+            let uid = doc.uid;
+            // View › New Window works on the active window's workbook. A parked workbook is made
+            // active first; the window in use is only remapped after the commands have run, so it
+            // keeps its workbook.
+            let showing =
+                self.ui_window().or_else(|| self.session.active_window()).and_then(|w| self.session.window(w)).is_some_and(|w| w.doc_uid == uid);
+            if !showing {
+                self.run("window.activate", json!({"doc": uid}))?;
+            }
+            self.run("view.newWindow", json!({}))?;
+            self.after_engine();
+            return Ok(());
+        }
+        let before: HashSet<u64> = self.session.windows().iter().map(|w| w.id).collect();
+        match self.open_path_result(path) {
+            Ok(_) => {
+                // A file opened in a window of its own: the new engine window is marked for a
+                // native window of its own instead of taking over the window in use.
+                if let Some(new) = self.session.windows().iter().map(|w| w.id).find(|id| !before.contains(id)) {
+                    self.detach_native_window(new);
+                }
+                self.after_engine();
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The close icon of an open row: closes the whole workbook through File › Close's own path
+    /// (so a dirty workbook asks before losing changes). Returns the engine result.
+    pub fn file_list_close_document(&mut self, doc: u64) -> Result<Json, String> {
+        let is_active = self.session.active().is_some_and(|d| d.uid == doc);
+        if !is_active {
+            self.run("window.activate", json!({"doc": doc}))?;
+        }
+        let r = self.run("file.close", json!({"document": true}))?;
+        self.sync_file_memory();
+        Ok(r)
+    }
+
+    /// The close icon of a history row: forgets that path. Returns whether anything changed.
+    pub fn file_list_forget(&mut self, path: &str) -> bool {
+        let key = file_memory::path_key(path);
+        let before = self.file_list.history.len();
+        self.file_list.history.retain(|p| file_memory::path_key(p) != key);
+        let changed = self.file_list.history.len() != before;
+        if changed && let Err(e) = self.persist_file_memory() {
+            self.file_list.error = Some(e);
+        }
+        changed
+    }
+
+    /// Clears every history row.
+    pub fn file_list_clear_history(&mut self) {
+        if !self.file_list.history.is_empty() {
+            self.file_list.history.clear();
+            if let Err(e) = self.persist_file_memory() {
+                self.file_list.error = Some(e);
+            }
+        }
+    }
+
+    /// Folds the file list into its small expander strip, or opens it again; `None` toggles.
+    pub fn file_list_toggle(&mut self, collapsed: Option<bool>) -> Json {
+        self.file_list.collapsed = collapsed.unwrap_or(!self.file_list.collapsed);
+        // A manual fold is not undone by the pointer resting over the old list; a manual open
+        // starts the auto-hide countdown afresh.
+        self.file_list.pointer_inside_at = None;
+        if self.file_list.collapsed {
+            self.file_list.pane_rect = None;
+        }
+        self.file_list_json()
+    }
+
+    /// `ui.fileList`: open rows, history rows, the formats in effect and connection state.
+    pub fn file_list_json(&self) -> Json {
+        let hint = self.file_list_preview();
+        json!({
+            "attached": self.file_list.attached(),
+            "opened": self.file_open_entries().iter().map(|e| json!({
+                "doc": e.doc, "path": e.path, "label": e.label, "name": e.name, "dir": e.dir,
+                "active": e.active, "dirty": e.dirty,
+            })).collect::<Vec<_>>(),
+            "history": self.file_history_entries().iter().map(|e| json!({
+                "path": e.path, "label": e.label, "name": e.name, "dir": e.dir,
+            })).collect::<Vec<_>>(),
+            "favourite": self.file_favourite_entries().iter().map(|e| json!({
+                "path": e.path, "label": e.label, "name": e.name, "dir": e.dir,
+            })).collect::<Vec<_>>(),
+            "settings": {
+                "opened": row_format_json(&self.file_list.formats.opened),
+                "history": row_format_json(&self.file_list.formats.history),
+                "warningMdi": self.file_list.formats.warning_mdi,
+                "favourite": row_format_json(&self.file_list.formats.favourite),
+                "filespace": {
+                    "dock": self.file_list.formats.filespace.dock.id(),
+                    "hidetime": self.file_list.formats.filespace.hide_after_ms as f64 / 1000.0,
+                    "width": self.file_list.width,
+                },
+            },
+            "error": self.file_list.error,
+            "collapsed": self.file_list.collapsed,
+            // The status bar preview for the active workbook (hover only changes the live bar).
+            "hint": hint.as_ref().map(|(name, dir, _)| json!({"name": name, "dir": dir})),
+            "hintPath": hint.as_ref().and_then(|(_, _, path)| path.clone()),
+        })
+    }
+}
+
+/// `setting.yaml`'s row formats in `ui.fileList.settings`: the two templates, or the earlier
+/// one-line template under `format`.
+fn row_format_json(format: &file_memory::RowFormat) -> Json {
+    match format {
+        file_memory::RowFormat::Lines { name, dir } => json!({"name": name, "dir": dir}),
+        file_memory::RowFormat::OneLine(template) => json!({"format": template}),
+    }
+}
+
+/// The status bar's two pieces for a listed item: its formatted name and directory, trimmed of
+/// the row's padding, plus the full path for the tooltip (none for an untitled workbook). Absent
+/// when the row has no directory.
+fn preview_of_entry(name: &str, dir: Option<&str>, path: Option<&str>) -> Preview {
+    let name = name.trim().to_string();
+    let dir = dir.map(str::trim).filter(|dir| !dir.is_empty()).map(str::to_string);
+    (name, dir, path.map(str::to_string))
+}
+
+/// Directory identity of a file path: the canonical key of its directory, so different spellings
+/// of the same folder group together.
+fn directory_key(path: &str) -> String {
+    let dir = file_memory::format_entry("{dir}", path);
+    file_memory::path_key(&dir)
+}
+
+/// Stable grouping: groups appear in the order of their first entry, and the entries of a group
+/// keep their original relative order. This is what makes files of one directory adjacent without
+/// losing the recent-first order the history (or document order the open list) arrived in.
+fn group_by_directory<T>(entries: Vec<T>, key_of: impl Fn(&T) -> String) -> Vec<T> {
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, Vec<T>> = HashMap::new();
+    for entry in entries {
+        let key = key_of(&entry);
+        if let Some(group) = groups.get_mut(&key) {
+            group.push(entry);
+        } else {
+            order.push(key.clone());
+            groups.insert(key, vec![entry]);
+        }
+    }
+    order.into_iter().filter_map(|key| groups.remove(&key)).flatten().collect()
+}
+
+/// What a click in the pane asked for; applied after drawing so a command can re-layout safely.
+enum Action {
+    /// A history item's name: open it in the window it was clicked in.
+    OpenInCurrent { path: String },
+    /// A window-with-plus button: another window for this file.
+    OpenInNewWindow { path: String },
+    /// An open item's name: bring its existing window forward.
+    ActivateOpen { doc: u64 },
+    /// The close icon of an open item.
+    CloseOpen { doc: u64 },
+    /// The close icon of a history item.
+    Forget { path: String },
+    /// The star button of an item: star a file (append it to the favourites) or unstar it.
+    ToggleFavourite { path: String },
+}
+
+/// What one row's pointer interaction reported.
+struct RowClicks {
+    label: bool,
+    new_window: bool,
+    close: bool,
+    favourite: bool,
+    hovered: bool,
+    /// The whole item's rectangle, for the status bar's hover preview.
+    rect: Rect,
+}
+
+/// Draws the left pane. Does nothing when file memory is not attached (tests, embedding, web).
+pub fn show(app: &mut SheetApp, ui: &mut Ui) {
+    if !app.file_list.attached() {
+        app.file_list.hint_name = None;
+        app.file_list.hint_dir = None;
+        app.file_list.hint_path = None;
+        app.file_list.row_previews.clear();
+        app.file_list.pane_rect = None;
+        app.file_list.pointer_inside_at = None;
+        return;
+    }
+    // Look at setting.yaml / memory.yaml a few times a second: an edited template, display flag,
+    // dock/hidetime, history, favourite list or remembered width takes effect without a restart.
+    // The draw wakes itself for the next look.
+    const CONFIG_POLL_MS: f64 = 400.0;
+    let poll_now = crate::monotonic_ms();
+    if poll_now - app.file_list.config_checked_at >= CONFIG_POLL_MS {
+        app.file_list.config_checked_at = poll_now;
+        app.poll_file_config(ui);
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(CONFIG_POLL_MS as u64));
+    // `local.display.filespace.hidetime`: collapse the pane after that long without the pointer
+    // in it (0 keeps it open), and open a folded pane again as the pointer moves into the file
+    // area — the strip it folded into, or where the pane was. The rectangle is the pane's from
+    // its last draw.
+    let hide_after_ms = app.file_list.formats.filespace.hide_after_ms;
+    let pointer_inside = ui.ctx().pointer_latest_pos().is_some_and(|pos| app.file_list.pane_rect.is_some_and(|rect| rect.contains(pos)));
+    if hide_after_ms == 0 {
+        app.file_list.pointer_inside_at = None;
+    } else if app.file_list.collapsed {
+        if pointer_inside {
+            app.file_list.collapsed = false;
+            app.file_list.pointer_inside_at = Some(crate::monotonic_ms());
+        }
+    } else if pointer_inside {
+        app.file_list.pointer_inside_at = Some(crate::monotonic_ms());
+    } else {
+        let now = crate::monotonic_ms();
+        match app.file_list.pointer_inside_at {
+            None => app.file_list.pointer_inside_at = Some(now),
+            Some(since) if now - since >= hide_after_ms as f64 => {
+                app.file_list.collapsed = true;
+                app.file_list.pointer_inside_at = None;
+            }
+            Some(since) => {
+                // Wake the app at the deadline even when nothing else asks for a repaint.
+                let left = (hide_after_ms as f64 - (now - since)).max(1.0);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(left.ceil() as u64));
+            }
+        }
+    }
+    let t = Tokens::get(ui.ctx());
+    let lang = app.ui.language;
+    if app.file_list.collapsed {
+        let mut expand = false;
+        let dock_right = app.file_list.formats.filespace.dock == Dock::Right;
+        let panel = if dock_right {
+            egui::Panel::right(("gridcraft_file_list_collapsed", true))
+        } else {
+            egui::Panel::left(("gridcraft_file_list_collapsed", false))
+        };
+        let response =
+            panel.exact_size(COLLAPSED_W).frame(egui::Frame::NONE.fill(t.ribbon).inner_margin(egui::Margin::symmetric(4, 8))).show(ui, |ui| {
+                let tip = lang.tr("Expand file list");
+                if chevron_button(ui, "»", tip, tip).clicked() {
+                    expand = true;
+                }
+            });
+        app.file_list.pane_rect = Some(response.response.rect);
+        if expand {
+            app.file_list.collapsed = false;
+            app.file_list.pointer_inside_at = Some(crate::monotonic_ms());
+        }
+        let preview = app.file_list_preview();
+        app.file_list.hint_name = preview.as_ref().map(|(name, _, _)| name.clone());
+        app.file_list.hint_dir = preview.as_ref().and_then(|(_, dir, _)| dir.clone());
+        app.file_list.hint_path = preview.and_then(|(_, _, path)| path);
+        app.file_list.row_previews.clear();
+        return;
+    }
+    let open_entries = app.file_open_entries();
+    let history_entries = app.file_history_entries();
+    let favourite_entries = app.file_favourite_entries();
+    let error = app.file_list.error.clone();
+    let mut actions: Vec<Action> = Vec::new();
+    let mut hovered: Option<Preview> = None;
+    let mut collapse = false;
+    let mut rows: Vec<(Rect, Preview)> = Vec::new();
+    let favourite_keys: HashSet<String> = app.file_list.favourite.iter().map(|p| file_memory::path_key(p)).collect();
+
+    let dock_right = app.file_list.formats.filespace.dock == Dock::Right;
+    let panel = if dock_right { egui::Panel::right(("gridcraft_file_list", true)) } else { egui::Panel::left(("gridcraft_file_list", false)) };
+    let response = panel
+        .resizable(true)
+        .default_size(app.file_list.width)
+        .frame(egui::Frame::NONE.fill(t.ribbon).inner_margin(egui::Margin::symmetric(10, 8)))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(lang.tr("Files")).font(theme::ui_bold(13.0)).color(t.text));
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    let tip = lang.tr("Collapse file list");
+                    if chevron_button(ui, "«", tip, tip).clicked() {
+                        collapse = true;
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            egui::ScrollArea::vertical().id_salt("gridcraft_file_list_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                if let Some(error) = &error {
+                    ui.add(egui::Label::new(RichText::new(error).font(theme::ui_font(11.5)).color(t.danger)).wrap());
+                    ui.add_space(4.0);
+                }
+                section_heading(ui, lang.tr("Open files"));
+                if open_entries.is_empty() {
+                    empty_note(ui, lang.tr("No open files"));
+                }
+                for e in &open_entries {
+                    let key = e.path.as_deref().map(file_memory::path_key).unwrap_or_else(|| format!("\u{0}untitled-{}", e.doc));
+                    let path = e.path.as_deref().unwrap_or("");
+                    let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
+                    let close_tip = lang.tr_fill("Close {file}", &[("file", &e.name)]);
+                    // A workbook without a file yet has nothing to pin.
+                    let favourited = e.path.as_deref().is_some_and(|p| favourite_keys.contains(&file_memory::path_key(p)));
+                    let fav_tip = e.path.as_ref().map(|_| {
+                        if favourited {
+                            lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)])
+                        } else {
+                            lang.tr_fill("Add {file} to favourites", &[("file", &e.name)])
+                        }
+                    });
+                    let preview = preview_of_entry(&e.name, e.dir.as_deref(), e.path.as_deref());
+                    let clicks = file_row(
+                        ui,
+                        "open",
+                        &key,
+                        &e.name,
+                        e.dir.as_deref(),
+                        path,
+                        &e.label,
+                        e.active,
+                        &new_tip,
+                        Some(&close_tip),
+                        fav_tip.as_deref(),
+                        favourited,
+                    );
+                    rows.push((clicks.rect, preview.clone()));
+                    if clicks.hovered {
+                        hovered = Some(preview);
+                    }
+                    if clicks.close {
+                        actions.push(Action::CloseOpen { doc: e.doc });
+                    } else if clicks.new_window {
+                        if let Some(path) = &e.path {
+                            actions.push(Action::OpenInNewWindow { path: path.clone() });
+                        }
+                    } else if clicks.favourite {
+                        if let Some(path) = &e.path {
+                            actions.push(Action::ToggleFavourite { path: path.clone() });
+                        }
+                    } else if clicks.label {
+                        actions.push(Action::ActivateOpen { doc: e.doc });
+                    }
+                }
+
+                section_divider(ui, t.ribbon_border);
+                section_heading(ui, lang.tr("History"));
+                if history_entries.is_empty() {
+                    empty_note(ui, lang.tr("No file history yet."));
+                }
+                for e in &history_entries {
+                    let key = file_memory::path_key(&e.path);
+                    let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
+                    let close_tip = lang.tr_fill("Remove {file} from history", &[("file", &e.name)]);
+                    let favourited = favourite_keys.contains(&file_memory::path_key(&e.path));
+                    let fav_tip = if favourited {
+                        lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)])
+                    } else {
+                        lang.tr_fill("Add {file} to favourites", &[("file", &e.name)])
+                    };
+                    let preview = preview_of_entry(&e.name, e.dir.as_deref(), Some(&e.path));
+                    let clicks = file_row(
+                        ui,
+                        "history",
+                        &key,
+                        &e.name,
+                        e.dir.as_deref(),
+                        &e.path,
+                        &e.label,
+                        false,
+                        &new_tip,
+                        Some(&close_tip),
+                        Some(&fav_tip),
+                        favourited,
+                    );
+                    rows.push((clicks.rect, preview.clone()));
+                    if clicks.hovered {
+                        hovered = Some(preview);
+                    }
+                    if clicks.close {
+                        actions.push(Action::Forget { path: e.path.clone() });
+                    } else if clicks.new_window {
+                        actions.push(Action::OpenInNewWindow { path: e.path.clone() });
+                    } else if clicks.favourite {
+                        actions.push(Action::ToggleFavourite { path: e.path.clone() });
+                    } else if clicks.label {
+                        actions.push(Action::OpenInCurrent { path: e.path.clone() });
+                    }
+                }
+
+                // Favourites sit at the very bottom, after the whole history section (not mixed
+                // into it or adjacent to the open rows).
+                section_divider(ui, t.ribbon_border);
+                section_heading(ui, lang.tr("Favourite"));
+                if favourite_entries.is_empty() {
+                    empty_note(ui, lang.tr("No favourite files yet."));
+                }
+                for e in &favourite_entries {
+                    let key = file_memory::path_key(&e.path);
+                    let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
+                    let fav_tip = lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)]);
+                    let preview = preview_of_entry(&e.name, e.dir.as_deref(), Some(&e.path));
+                    let clicks =
+                        file_row(ui, "favourite", &key, &e.name, e.dir.as_deref(), &e.path, &e.label, false, &new_tip, None, Some(&fav_tip), true);
+                    rows.push((clicks.rect, preview.clone()));
+                    if clicks.hovered {
+                        hovered = Some(preview);
+                    }
+                    if clicks.new_window {
+                        actions.push(Action::OpenInNewWindow { path: e.path.clone() });
+                    } else if clicks.favourite {
+                        actions.push(Action::ToggleFavourite { path: e.path.clone() });
+                    } else if clicks.label {
+                        actions.push(Action::OpenInCurrent { path: e.path.clone() });
+                    }
+                }
+            });
+        });
+    app.file_list.pane_rect = Some(response.response.rect);
+    // Remember the pane's width when it changes: a drag settles it, and the debounce below writes
+    // it to memory.yaml (save_file_memory does too on exit).
+    let drawn_width = response.response.rect.width();
+    if (drawn_width - app.file_list.width).abs() > 0.5 {
+        app.file_list.width = drawn_width;
+        app.file_list.width_changed_at = Some(crate::monotonic_ms());
+    }
+    app.file_list.row_previews = rows;
+
+    if collapse {
+        app.file_list.collapsed = true;
+        app.file_list.pane_rect = None;
+        app.file_list.pointer_inside_at = None;
+    }
+    for action in actions {
+        match action {
+            Action::OpenInCurrent { path } => {
+                if let Err(e) = app.file_list_open_in_current(&path) {
+                    app.alert(e);
+                }
+            }
+            Action::ActivateOpen { doc } => {
+                if let Err(e) = app.file_list_activate(doc) {
+                    app.alert(e);
+                }
+            }
+            Action::OpenInNewWindow { path } => {
+                if let Err(e) = app.file_list_open_in_new_window(&path) {
+                    app.alert(e);
+                }
+            }
+            Action::CloseOpen { doc } => {
+                if let Err(e) = app.file_list_close_document(doc) {
+                    app.alert(e);
+                }
+            }
+            Action::Forget { path } => {
+                app.file_list_forget(&path);
+            }
+            Action::ToggleFavourite { path } => {
+                let command = if app.file_list_is_favourite(&path) { "ui.fileList.unfavourite" } else { "ui.fileList.favourite" };
+                if let Err(e) = app.run(command, json!({"path": path})) {
+                    app.alert(e);
+                }
+            }
+        }
+    }
+    app.sync_file_memory();
+    // Write the remembered width once it has stopped changing (mid-drag frames do not each write
+    // the file), waking the app at the deadline.
+    if let Some(changed_at) = app.file_list.width_changed_at {
+        const WIDTH_SAVE_DELAY_MS: f64 = 400.0;
+        let now = crate::monotonic_ms();
+        if now - changed_at >= WIDTH_SAVE_DELAY_MS {
+            app.file_list.width_changed_at = None;
+            if let Err(e) = app.persist_file_memory() {
+                app.file_list.error = Some(e);
+            }
+        } else {
+            let left = (WIDTH_SAVE_DELAY_MS - (now - changed_at)).max(1.0);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(left.ceil() as u64));
+        }
+    }
+    let preview = hovered.or_else(|| app.file_list_preview());
+    app.file_list.hint_name = preview.as_ref().map(|(name, _, _)| name.clone());
+    app.file_list.hint_dir = preview.as_ref().and_then(|(_, dir, _)| dir.clone());
+    app.file_list.hint_path = preview.and_then(|(_, _, path)| path);
+}
+
+fn section_heading(ui: &mut Ui, text: &str) {
+    let t = Tokens::get(ui.ctx());
+    ui.add_space(4.0);
+    ui.label(RichText::new(text).font(theme::ui_bold(11.0)).color(t.text_dim));
+    ui.add_space(2.0);
+}
+
+/// A small focusable chevron button for folding the file list, with its own translated name and
+/// tooltip; the arrow is decorative, so it does not become the accessible name.
+fn chevron_button(ui: &mut Ui, glyph: &str, name: &str, tip: &str) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, t.hover);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect.shrink(1.0), 4.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
+    }
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, theme::ui_font(15.0), t.text_dim);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    resp.on_hover_text(tip)
+}
+
+fn empty_note(ui: &mut Ui, text: &str) {
+    let t = Tokens::get(ui.ctx());
+    ui.add_space(2.0);
+    ui.add(egui::Label::new(RichText::new(text).font(theme::ui_font(11.5)).italics().color(t.text_dim)).wrap());
+    ui.add_space(2.0);
+}
+
+fn section_divider(ui: &mut Ui, color: Color32) {
+    ui.add_space(8.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, color);
+    ui.add_space(4.0);
+}
+
+/// One item, two lines of the same control: the file name on top and the directory in gray below
+/// it. The right end carries small icon buttons: the star (favourite), the window-with-plus
+/// ("new window") and the optional close/remove cross at the far edge. Returns what the pointer
+/// did.
+#[allow(clippy::too_many_arguments)]
+fn file_row(
+    ui: &mut Ui,
+    kind: &'static str,
+    key: &str,
+    name: &str,
+    dir: Option<&str>,
+    path: &str,
+    accessible: &str,
+    active: bool,
+    new_tip: &str,
+    close_tip: Option<&str>,
+    fav_tip: Option<&str>,
+    favourited: bool,
+) -> RowClicks {
+    let t = Tokens::get(ui.ctx());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+    let close_rect = close_tip.map(|_| Rect::from_min_size(pos2(rect.right() - BTN - 2.0, rect.center().y - BTN / 2.0), vec2(BTN, BTN)));
+    let new_rect = match close_rect {
+        Some(c) => Rect::from_min_size(pos2(c.left() - BTN - BTN_GAP, c.top()), vec2(BTN, BTN)),
+        None => Rect::from_min_size(pos2(rect.right() - BTN - 2.0, rect.center().y - BTN / 2.0), vec2(BTN, BTN)),
+    };
+    let fav_rect = fav_tip.map(|_| Rect::from_min_size(pos2(new_rect.left() - BTN - BTN_GAP, new_rect.top()), vec2(BTN, BTN)));
+    let buttons_left = fav_rect.map(|r| r.left()).unwrap_or(new_rect.left());
+    let label_rect = Rect::from_min_max(rect.min, pos2(buttons_left - 4.0, rect.bottom()));
+
+    let label_resp = ui.interact(label_rect, ui.make_persistent_id(("gridcraft_file_list_row", kind, key)), Sense::click());
+    // An untitled workbook has no path: no tooltip rather than an empty one.
+    let label_resp = if path.is_empty() { label_resp } else { label_resp.on_hover_text(path) };
+    let new_resp = ui.interact(new_rect, ui.make_persistent_id(("gridcraft_file_list_new", kind, key)), Sense::click()).on_hover_text(new_tip);
+    let close_resp = close_tip
+        .zip(close_rect)
+        .map(|(tip, r)| ui.interact(r, ui.make_persistent_id(("gridcraft_file_list_close", kind, key)), Sense::click()).on_hover_text(tip));
+    let fav_resp = fav_tip
+        .zip(fav_rect)
+        .map(|(tip, r)| ui.interact(r, ui.make_persistent_id(("gridcraft_file_list_fav", kind, key)), Sense::click()).on_hover_text(tip));
+    let hovered = label_resp.hovered()
+        || new_resp.hovered()
+        || close_resp.as_ref().is_some_and(|r| r.hovered())
+        || fav_resp.as_ref().is_some_and(|r| r.hovered());
+
+    let p = ui.painter();
+    if active {
+        p.rect_filled(rect, 4.0, t.pressed);
+        p.rect_filled(Rect::from_min_size(rect.min, vec2(2.0, rect.height())), 0.0, t.accent);
+    } else if hovered {
+        p.rect_filled(rect, 4.0, t.hover);
+    }
+    if new_resp.is_pointer_button_down_on() {
+        p.rect_filled(new_rect, 4.0, t.pressed);
+    } else if new_resp.hovered() {
+        p.rect_filled(new_rect, 4.0, t.hover);
+    }
+    if let (Some(close_rect), Some(close_resp)) = (close_rect, close_resp.as_ref()) {
+        if close_resp.is_pointer_button_down_on() {
+            p.rect_filled(close_rect, 4.0, t.pressed);
+        } else if close_resp.hovered() {
+            p.rect_filled(close_rect, 4.0, t.danger.gamma_multiply(0.18));
+        }
+    }
+    if let (Some(fav_rect), Some(fav_resp)) = (fav_rect, fav_resp.as_ref()) {
+        if fav_resp.is_pointer_button_down_on() {
+            p.rect_filled(fav_rect, 4.0, t.pressed);
+        } else if fav_resp.hovered() {
+            p.rect_filled(fav_rect, 4.0, t.hover);
+        }
+    }
+
+    // Two lines of one item: the file name, then the directory indented under it in gray.
+    let label_left = label_rect.left() + PAD_X;
+    let label_w = (label_rect.width() - PAD_X * 2.0).max(0.0);
+    let name_font = if active { theme::ui_bold(12.5) } else { theme::ui_font(12.5) };
+    let mut name_job = egui::text::LayoutJob::simple_singleline(name.to_string(), name_font, t.text);
+    name_job.wrap = egui::text::TextWrapping::truncate_at_width(label_w);
+    let name_galley = p.layout_job(name_job);
+    let dir_font = theme::ui_font(11.5);
+    let dir_galley = dir.map(|dir| {
+        let mut job = egui::text::LayoutJob::simple_singleline(dir.to_string(), dir_font, t.text_dim);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((label_w - DIR_INDENT).max(0.0));
+        p.layout_job(job)
+    });
+    let name_h = name_galley.size().y;
+    let gap = 1.0;
+    let total = match &dir_galley {
+        Some(d) => name_h + gap + d.size().y,
+        None => name_h,
+    };
+    let top = rect.center().y - total / 2.0;
+    let clip = p.with_clip_rect(label_rect);
+    clip.galley(pos2(label_left, top), name_galley, t.text);
+    if let Some(d) = dir_galley {
+        clip.galley(pos2(label_left + DIR_INDENT, top + name_h + gap), d, t.text_dim);
+    }
+
+    // Small icon buttons (no text): the star, the window with a plus, then the optional cross.
+    let icon_color = |resp: &egui::Response, hot: Color32| {
+        if resp.hovered() || resp.has_focus() {
+            hot
+        } else if active {
+            t.text
+        } else {
+            t.text_dim
+        }
+    };
+    if let (Some(fav_rect), Some(fav_resp)) = (fav_rect, fav_resp.as_ref()) {
+        icons::paint_star(p, Rect::from_center_size(fav_rect.center(), vec2(14.0, 14.0)), icon_color(fav_resp, t.accent), favourited);
+    }
+    icons::paint(p, Rect::from_center_size(new_rect.center(), vec2(15.0, 15.0)), Icon::NewWindow, icon_color(&new_resp, t.accent));
+    if let (Some(close_rect), Some(close_resp)) = (close_rect, close_resp.as_ref()) {
+        icons::paint(p, Rect::from_center_size(close_rect.center(), vec2(13.0, 13.0)), Icon::Close, icon_color(close_resp, t.danger));
+    }
+
+    let focus = |rect: Rect, resp: &egui::Response| {
+        if resp.has_focus() {
+            ui.painter().rect_stroke(rect.shrink(1.0), 4.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
+        }
+    };
+    focus(label_rect, &label_resp);
+    focus(new_rect, &new_resp);
+    if let (Some(close_rect), Some(close_resp)) = (close_rect, close_resp.as_ref()) {
+        focus(close_rect, close_resp);
+    }
+    if let (Some(fav_rect), Some(fav_resp)) = (fav_rect, fav_resp.as_ref()) {
+        focus(fav_rect, fav_resp);
+    }
+
+    label_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, accessible));
+    new_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, new_tip));
+    if let Some(close_resp) = &close_resp {
+        close_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, close_tip.unwrap_or("")));
+    }
+    if let Some(fav_resp) = &fav_resp {
+        fav_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, fav_tip.unwrap_or("")));
+    }
+    for resp in [&label_resp, &new_resp] {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+    }
+    for resp in [close_resp.as_ref(), fav_resp.as_ref()].into_iter().flatten() {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+    }
+
+    RowClicks {
+        label: label_resp.clicked(),
+        new_window: new_resp.clicked(),
+        close: close_resp.as_ref().is_some_and(|r| r.clicked()),
+        favourite: fav_resp.as_ref().is_some_and(|r| r.clicked()),
+        hovered,
+        rect,
+    }
+}

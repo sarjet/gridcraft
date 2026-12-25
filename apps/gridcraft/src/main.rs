@@ -35,6 +35,7 @@ mod opener;
 mod print;
 mod process_identity;
 mod profile_root;
+mod single_instance;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -57,10 +58,25 @@ struct App {
     nightly: nightly_session::Shared,
     /// Whether this window already told the user the previous session did not finish.
     nightly_notice_shown: bool,
+    /// The single-instance endpoint: later launches hand this window their files (see
+    /// [`single_instance`]); `None` for a control/agent run or when the feature could not start.
+    instance: Option<single_instance::SingleInstance>,
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // A later launch (a double-click on a workbook) handed these files to this window: open
+        // each as File › Open does — the window in use takes it over and the previous workbook
+        // stays under Open files — and bring this window to the front.
+        if let Some(instance) = &self.instance {
+            let (files, focus) = instance.take();
+            for path in &files {
+                self.app.open_path(path);
+            }
+            if focus || !files.is_empty() {
+                self.app.bring_forward = true;
+            }
+        }
         #[cfg(target_os = "macos")]
         {
             if self.menu.is_none() && std::env::var_os("GRIDCRAFT_NO_NATIVE_MENU").is_none() {
@@ -96,8 +112,13 @@ impl eframe::App for App {
         self.app.with_agent_input(|app| windows.show(app, ui));
     }
     fn on_exit(&mut self) {
+        // Drop the single-instance endpoint first: a launch from now on starts its own window.
+        self.instance = None;
         print::finish_pending_jobs();
         save_prefs(&self.app);
+        // The portable file history beside the executable; a no-op when it was never attached
+        // (`GRIDCRAFT_NO_PREFS` or no executable folder).
+        self.app.save_file_memory();
         // A ready update installs once the process has exited. The macOS exit below skips
         // dropping the app, so the helper is started here. A nightly has no updater at all.
         if gridcraft_ui_egui::channel::stable_services_allowed() {
@@ -189,6 +210,47 @@ fn prefs_enabled() -> bool {
 /// Where the log files live: `logs` in the settings folder, next to `ui.json` (see `logging`).
 fn log_dir() -> Option<std::path::PathBuf> {
     app_dirs::log_dir()
+}
+
+/// Log folders to try in order: the settings folder first, then `logs/` beside the executable for
+/// a portable run whose settings folder is refused. `GRIDCRAFT_NO_PREFS` passes neither.
+fn log_candidates(primary: Option<std::path::PathBuf>, portable_dir: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = primary.into_iter().collect();
+    if let Some(portable) = portable_dir.map(|dir| dir.join("logs"))
+        && !candidates.contains(&portable)
+    {
+        candidates.push(portable);
+    }
+    candidates
+}
+
+/// Attaches the log file, trying the settings folder first and `logs/` beside the executable for
+/// a portable run whose settings folder is refused. Falls back to standard error only.
+fn attach_logger(logger: &logging::AppLogger) {
+    let candidates = if prefs_enabled() { log_candidates(log_dir(), app_dirs::portable_dir().as_deref()) } else { Vec::new() };
+    let mut attached = None;
+    let mut last_error = None;
+    for dir in candidates {
+        match logger.attach_dir(&dir) {
+            Ok(path) => {
+                attached = Some(path);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    match attached {
+        Some(path) => {
+            log::info!("{} {}, log file {}", gridcraft_ui_egui::channel::name(), gridcraft_ui_egui::channel::version(), path.display())
+        }
+        None => {
+            // Standard error only by now (`attach_dir` gave up on the file); unlike `eprintln!`, never panics.
+            logger.no_file();
+            if let Some(error) = last_error {
+                log::warn!("no log file: {error}");
+            }
+        }
+    }
 }
 
 /// Load saved interface and engine preferences, canonicalizing unsupported legacy region tags.
@@ -611,6 +673,27 @@ fn main() -> eframe::Result<()> {
         eprintln!("gridcraft: {problem}");
         std::process::exit(2);
     }
+    // A normal desktop launch joins the running window: a second launch (a double-click on a
+    // workbook) hands its files to the instance already on screen and ends, while the first
+    // launch owns the single-instance endpoint. Runs with `--control` / `--sample` or without
+    // preferences (agents' runs) keep their own window. `GRIDCRAFT_SINGLE_INSTANCE=1|0` forces
+    // the feature (a test driving the owner through the control channel sets 1).
+    let single_instance_on = match std::env::var("GRIDCRAFT_SINGLE_INSTANCE").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => parsed.control_port.is_none() && parsed.sample.is_none() && prefs_enabled(),
+    };
+    let mut instance = None;
+    if single_instance_on && let Some(dir) = config_dir() {
+        match single_instance::claim(&dir, if nightly { "nightly" } else { "stable" }, &files) {
+            single_instance::Claim::Owner(handle) => instance = Some(handle),
+            single_instance::Claim::Forwarded => {
+                log::info!("another GridCraft window is running; handed {} file(s) to it", files.len());
+                return Ok(());
+            }
+            single_instance::Claim::Skipped => {}
+        }
+    }
     // `--control`: bound now, so a taken port or a bad token fails before a window opens.
     let control = match control_port.map(|port| bind_control(port, control_token.as_deref(), &parsed)).transpose() {
         Ok(control) => std::cell::Cell::new(control),
@@ -622,24 +705,25 @@ fn main() -> eframe::Result<()> {
     // The log file lives in the settings folder, next to the preferences; opened after the
     // arguments, so `--version` leaves no file behind. Records logged until now are written to it
     // first. Runs without preferences (agents' test runs) log to standard error only, so they
-    // don't rotate away the user's own logs.
+    // don't rotate away the user's own logs. A portable copy launched where `%APPDATA%` cannot be
+    // written (or another instance holds the old log against rotation) falls back to `logs/`
+    // beside the executable, like `memory.yaml` and `setting.yaml`.
     if let Some(logger) = logger {
-        match log_dir().filter(|_| prefs_enabled()) {
-            Some(dir) => match logger.attach_dir(&dir) {
-                Ok(path) => {
-                    log::info!("{} {}, log file {}", gridcraft_ui_egui::channel::name(), gridcraft_ui_egui::channel::version(), path.display())
-                }
-                // Standard error only by now (`attach_dir` gave up on the file); unlike `eprintln!`, never panics.
-                Err(e) => log::warn!("no log file: {e}"),
-            },
-            None => logger.no_file(),
-        }
+        attach_logger(logger);
     }
     let mut app = SheetApp::new(Session::new(), services());
     app.watch_desktop_theme();
     // Load the saved region and then the explicit override before a sample, blank workbook
     // or command-line file can perform its first recalculation.
     load_prefs(&mut app);
+    // The portable file history lives beside the running executable (`memory.yaml`,
+    // `setting.yaml`). Attach before any sample, blank workbook or command-line file opens so the
+    // sidebar records them; a run without preferences (`GRIDCRAFT_NO_PREFS`) touches neither file.
+    if prefs_enabled()
+        && let Some(dir) = app_dirs::portable_dir()
+    {
+        app.attach_file_memory(dir);
+    }
     if let Some(region) = parsed.region {
         app.session.set_region_override(region);
     }
@@ -735,6 +819,7 @@ fn main() -> eframe::Result<()> {
     // The app waits here until a start gets as far as creating it; a start that fails before
     // (no graphics adapter, device or surface) leaves it here for the next attempt.
     let pending = std::cell::Cell::new(Some(app));
+    let instance = std::cell::Cell::new(instance);
     let run = |options: eframe::NativeOptions| {
         eframe::run_native(
             gridcraft_ui_egui::channel::name(),
@@ -743,6 +828,10 @@ fn main() -> eframe::Result<()> {
                 let Some(mut app) = pending.take() else {
                     return Err("the app was already created".into());
                 };
+                let instance = instance.take();
+                if let Some(handle) = &instance {
+                    handle.attach_context(cc.egui_ctx.clone());
+                }
                 gridcraft_ui_egui::framework::install(&cc.egui_ctx)?;
                 SheetApp::setup_context_for_language(&cc.egui_ctx, app.ui.dark, app.ui.language);
                 if let Some(control) = control.take() {
@@ -763,6 +852,7 @@ fn main() -> eframe::Result<()> {
                     apple_events: apple_events.connect(&cc.egui_ctx),
                     nightly: session_watch.clone(),
                     nightly_notice_shown,
+                    instance,
                 }))
             }),
         )
@@ -793,6 +883,23 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod region_tests {
     use super::desktop_args;
+
+    #[test]
+    fn log_candidates_try_the_settings_folder_then_the_portable_folder() {
+        let settings = std::path::PathBuf::from(r"C:\Users\u\AppData\Roaming\GridCraft\logs");
+        let portable = std::path::Path::new(r"C:\portable\gridcraft");
+        assert_eq!(
+            super::log_candidates(Some(settings.clone()), Some(portable)),
+            vec![settings.clone(), std::path::PathBuf::from(r"C:\portable\gridcraft\logs")]
+        );
+        assert_eq!(
+            super::log_candidates(Some(std::path::PathBuf::from(r"C:\portable\gridcraft\logs")), Some(portable)),
+            vec![std::path::PathBuf::from(r"C:\portable\gridcraft\logs")],
+            "the same folder is tried once"
+        );
+        assert_eq!(super::log_candidates(None, Some(portable)), vec![std::path::PathBuf::from(r"C:\portable\gridcraft\logs")]);
+        assert!(super::log_candidates(None, None).is_empty(), "a run without preferences has no log file");
+    }
 
     /// Build owned startup arguments for synthetic parser tests.
     fn args(values: &[&str]) -> Vec<String> {

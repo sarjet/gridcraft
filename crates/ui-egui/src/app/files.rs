@@ -2,16 +2,32 @@ use super::{Json, Notice, NoticeKind, OpenWindow, SaveRequest, SheetApp, clean_e
 
 impl SheetApp {
     pub fn open_path(&mut self, path: &str) {
-        match self.run("file.open", json!({"path": path})) {
-            Ok(r) => self.after_open(Some(path), &r),
-            // A password-protected workbook: ask for the password; the dialog opens it.
-            Err(e) if e.contains(gridcraft_engine::io::PASSWORD_REQUIRED) => self.open_dialog("openPassword", json!({"path": path})),
-            Err(e) if e.contains(gridcraft_engine::io::MODIFY_PASSWORD_REQUIRED) => {
-                self.open_dialog("openPassword", json!({"path": path, "modify": true}))
-            }
-            Err(e) => self.message = Some(("GridCraft".into(), clean_error(&e))),
+        if let Err(e) = self.open_path_result(path) {
+            self.message = Some(("GridCraft".into(), e));
         }
         self.after_engine();
+    }
+
+    /// Opens a file and reports failure to the caller instead of showing it. The left file list
+    /// uses this so a script sees the error; [`SheetApp::open_path`] shows it in a message box.
+    /// A password-protected workbook opens the password dialog instead and returns `Ok`.
+    pub(crate) fn open_path_result(&mut self, path: &str) -> Result<Json, String> {
+        match self.run("file.open", json!({"path": path})) {
+            Ok(r) => {
+                self.after_open(Some(path), &r);
+                Ok(r)
+            }
+            // A password-protected workbook: ask for the password; the dialog opens it.
+            Err(e) if e.contains(gridcraft_engine::io::PASSWORD_REQUIRED) => {
+                self.open_dialog("openPassword", json!({"path": path}));
+                Ok(json!({"dialog": "openPassword"}))
+            }
+            Err(e) if e.contains(gridcraft_engine::io::MODIFY_PASSWORD_REQUIRED) => {
+                self.open_dialog("openPassword", json!({"path": path, "modify": true}));
+                Ok(json!({"dialog": "openPassword"}))
+            }
+            Err(e) => Err(clean_error(&e)),
+        }
     }
 
     /// What follows a successful `file.open`: the workbook shows (not the Backstage), the Recent

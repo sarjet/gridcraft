@@ -36,6 +36,8 @@ pub mod dnd;
 pub mod doc_windows;
 pub mod editor;
 pub mod equation;
+pub mod file_memory;
+pub mod file_sidebar;
 mod floating_pictures;
 pub mod fonts;
 pub mod form_controls;
@@ -271,6 +273,10 @@ pub struct SheetApp {
     pub backstage: Option<backstage::Backstage>,
     pub message: Option<(String, String)>,
     pub toast: Option<(String, f64)>,
+    /// The left file list: open workbooks, file history and the formats read at startup. Empty
+    /// and hidden unless the desktop shell attached a memory folder, so tests and the web don't
+    /// read or write next to the executable.
+    pub file_list: file_sidebar::FileList,
     /// Dismissible info bar under the ribbon (open-time notices).
     pub notice: Option<Notice>,
     pub services: Services,
@@ -408,6 +414,11 @@ pub struct SheetApp {
     /// tests, embedding hosts) one window shows the active workbook window, and its close button
     /// quits.
     pub native_windows: bool,
+    /// Engine window ids a command asked to open in a native window of their own (View › New
+    /// Window, the file list's new-window button for a file not open yet, File › New). Every
+    /// other new window — a file opened — takes over the native window in use, so one window
+    /// switches between the open files (`doc_windows`).
+    pub new_native_windows: Vec<u64>,
     /// View › Arrange All's layout and windows, waiting for the native windows to move.
     pub arrange_windows: Option<(String, Vec<u64>)>,
     /// The update check, the startup prompt and a running self-update (desktop only).

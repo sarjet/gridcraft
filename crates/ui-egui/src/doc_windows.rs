@@ -1,19 +1,28 @@
-//! Desktop: each workbook window is a native window of its own.
+//! Desktop: native windows over the engine's workbook windows.
 //!
-//! The engine owns the windows ([`Session::windows`]); [`DocWindows`] mirrors the visible ones in
-//! a [`WindowList`] and draws each through [`Viewports`]: the root viewport shows one window and
-//! every other window is an immediate viewport. Before a window draws, it becomes the engine's
-//! window and its interface state is swapped in ([`SheetApp::show_window`]); after the frame the
-//! focused window is active again, so menu commands, scripts and shortcuts outside a window's own
-//! input go to the window the user worked in last.
+//! The engine owns the windows ([`Session::windows`]); [`DocWindows`] mirrors the ones that are
+//! on screen in a [`WindowList`] and draws each through [`Viewports`]: the root viewport shows one
+//! window and every other window is an immediate viewport. Before a window draws, it becomes the
+//! engine's window and its interface state is swapped in ([`SheetApp::show_window`]); after the
+//! frame the focused window is active again, so menu commands, scripts and shortcuts outside a
+//! window's own input go to the window the user worked in last.
+//!
+//! One window by default. Opening a file from the file list, File › Open, a drop or the command
+//! line opens it in the native window the user is on: the workbook that window showed stays open
+//! as a parked engine window (listed under Open files with its edits, sheet, selection and scroll
+//! position), and switching to it brings it back into the same window. Only a window a command
+//! asks for explicitly — View › New Window, the file list's new-window button for a file that is
+//! not open yet, File › New — gets a native window of its own ([`SheetApp::new_native_windows`]).
+//! View › Hide hides a window until Unhide; it keeps its parked place and a native window shows
+//! the next one.
 //!
 //! Close and quit:
-//! - A window's close button closes that window (`window.close`): one of several windows on a
-//!   workbook closes without asking; a workbook's last window asks Save / Don't Save / Cancel when
-//!   it has unsaved changes.
+//! - A native window's close button closes the window it shows (`window.close`): with other
+//!   workbooks open, the next one takes over the window; closing a workbook's last window asks
+//!   Save / Don't Save / Cancel when it has unsaved changes.
 //! - Quit ([`SheetApp::request_quit`]) asks about each unsaved workbook in its window; Cancel stops.
 //! - When the root's window closes while others are open, another window moves into the root.
-//! - With no window left, the app quits, or (macOS) keeps running with its root hidden and the
+//! - With no workbook left, the app quits, or (macOS) keeps running with its root hidden and the
 //!   menu bar showing until a workbook is created or opened.
 //!
 //! [`Session::windows`]: gridcraft_engine::Session::windows
@@ -109,12 +118,50 @@ impl DocWindows {
         }
     }
 
-    /// Mirrors the engine's visible windows: closed or hidden windows lose their native window
-    /// (the root adopting another), new ones get one, and a window a command activated comes to
-    /// the front. With no window left, quits or hides the root.
+    /// Mirrors the engine's windows in the native ones. One native window shows the active open
+    /// workbook: a newly opened file, a parked open workbook switched to, or a hidden window
+    /// shown takes over the native window the user was using, keeping its place. Windows a
+    /// command asked to be windows of their own get one; closed and hidden ones leave (the root
+    /// adopting another). With no window left, quits or hides the root.
     fn sync(&mut self, app: &mut SheetApp, ctx: &egui::Context) {
-        let visible = visible_windows(app);
-        let gone: Vec<WindowId> = self.list.iter().filter(|(_, w)| !visible.contains(w)).map(|(id, _)| id).collect();
+        let active = app.session.active_window();
+        // What can be on screen: every window not hidden (View › Hide), or the active window when
+        // all are hidden, so the app still has a window to unhide them from.
+        let mut showable: Vec<u64> = app.session.windows().iter().filter(|w| !w.hidden).map(|w| w.id).collect();
+        if showable.is_empty() {
+            showable.extend(active);
+        }
+        let previous_active_native = self.list.active();
+
+        // A window a command asked to be a native window of its own gets one; the window the user
+        // is in keeps showing its workbook.
+        for w in std::mem::take(&mut app.new_native_windows) {
+            if showable.contains(&w) && self.find(w).is_none() {
+                self.list.open(w);
+            }
+        }
+
+        // The active window needs a native window. When it has none — a file just opened, a parked
+        // open workbook switched to, a hidden window shown — the native window the user was using
+        // shows it: the window keeps its place and no second window appears.
+        if let Some(a) = active.filter(|a| showable.contains(a))
+            && self.find(a).is_none()
+        {
+            let native = previous_active_native.filter(|id| self.list.contains(*id)).or_else(|| self.list.active());
+            match native {
+                Some(native) => {
+                    if let Some(slot) = self.list.get_mut(native) {
+                        *slot = a;
+                    }
+                }
+                None => {
+                    self.list.open(a);
+                }
+            }
+        }
+
+        // Windows whose engine window closed or was hidden lose their native window.
+        let gone: Vec<WindowId> = self.list.iter().filter(|(_, w)| !showable.contains(w)).map(|(id, _)| id).collect();
         let mut root_closed = false;
         for id in gone {
             root_closed |= self.viewports.root() == Some(id);
@@ -122,19 +169,14 @@ impl DocWindows {
         }
         if root_closed {
             // The window the engine brought forward, else the most recently focused.
-            let next = app.session.active_window().and_then(|w| self.find(w)).or_else(|| self.list.active());
+            let next = active.and_then(|w| self.find(w)).or_else(|| self.list.active());
             match next {
                 Some(id) => self.viewports.adopt(ctx, id),
                 None => self.viewports.set_root(None),
             }
         }
-        for w in visible {
-            if self.find(w).is_none() {
-                self.list.open(w);
-            }
-        }
         if self.viewports.root().is_none() {
-            let first = app.session.active_window().and_then(|w| self.find(w)).or_else(|| self.list.active());
+            let first = active.and_then(|w| self.find(w)).or_else(|| self.list.active());
             self.viewports.set_root(first);
         }
         if self.list.is_empty() {
@@ -155,7 +197,7 @@ impl DocWindows {
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
         }
         // A command or script activated another window: bring its native window forward.
-        if let Some(id) = app.session.active_window().and_then(|w| self.find(w))
+        if let Some(id) = active.and_then(|w| self.find(w))
             && self.list.active() != Some(id)
         {
             self.list.focus(id);
@@ -243,11 +285,15 @@ impl DocWindows {
     }
 }
 
-/// The windows that get a native window: every window not hidden (View › Hide), or the active one
-/// when all are hidden, so the app still has a window to unhide them from.
-fn visible_windows(app: &SheetApp) -> Vec<u64> {
-    let shown: Vec<u64> = app.session.windows().iter().filter(|w| !w.hidden).map(|w| w.id).collect();
-    if shown.is_empty() { app.session.active_window().into_iter().collect() } else { shown }
+impl SheetApp {
+    /// Marks engine window `window` for a native window of its own instead of taking over the
+    /// window in use (View › New Window, the file list's new-window button for a file that is not
+    /// open yet, File › New). [`DocWindows::sync`] takes the marks.
+    pub(crate) fn detach_native_window(&mut self, window: u64) {
+        if !self.new_native_windows.contains(&window) {
+            self.new_native_windows.push(window);
+        }
+    }
 }
 
 /// A native window's title: the window's ("Book1", "Book1:2"), marked while its workbook has

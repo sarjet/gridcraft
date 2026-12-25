@@ -487,7 +487,44 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
                     gridcraft_engine::Mode::Edit => "Edit",
                     gridcraft_engine::Mode::Point => "Point",
                 };
+                // The open-files list's item under the pointer (else the active workbook): the
+                // file name left of Ready, the directory right of it. The status bar runs across
+                // the window, under the file list too; the view and zoom controls on the right
+                // keep their room and the previews use all the rest. The name is shown whole when
+                // it can be (it may take up to half of that room) and the directory takes what is
+                // left. Over-long text is cut with an ellipsis and shows the full path on hover;
+                // on a very narrow window the previews are left out rather than painted over the
+                // controls.
+                let preview = app.file_list_status_preview(ui.ctx());
+                let reserve = 360.0;
+                let room_total = (ui.available_width() - reserve).max(0.0);
+                let mut dir_preview: Option<&str> = None;
+                let mut full_path: Option<&String> = None;
+                if room_total >= 120.0
+                    && let Some((name, dir, path)) = &preview
+                {
+                    let name_room = (room_total * 0.5).max(80.0);
+                    if let Some(resp) = status_preview(ui, name, t.text, name_room) {
+                        if let Some(path) = path {
+                            resp.on_hover_text(path);
+                        }
+                        ui.add_space(10.0);
+                    }
+                    dir_preview = dir.as_deref();
+                    full_path = path.as_ref();
+                }
                 text(ui, egui::RichText::new(app.ui.language.tr(mode)).font(theme::ui_font(12.5)).color(t.text_dim));
+                if let Some(dir) = dir_preview {
+                    let room = (ui.available_width() - reserve).max(0.0);
+                    if room >= 60.0 {
+                        ui.add_space(8.0);
+                        if let Some(resp) = status_preview(ui, dir, t.text_dim, room)
+                            && let Some(path) = full_path
+                        {
+                            resp.on_hover_text(path);
+                        }
+                    }
+                }
                 // F8 / Shift+F8 selection mode.
                 if let Some(label) = app.grid.selection_mode.status_text() {
                     ui.add_space(12.0);
@@ -598,6 +635,22 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
             });
         },
     );
+}
+
+/// One status-bar preview label: the text as drawn, or cut with an ellipsis into `room` points.
+/// Nothing when the room is too small to read.
+fn status_preview(ui: &mut Ui, text: &str, color: egui::Color32, room: f32) -> Option<egui::Response> {
+    if room < 60.0 {
+        return None;
+    }
+    let font = theme::ui_font(12.5);
+    let rich = egui::RichText::new(text).font(font.clone()).color(color);
+    let full = ui.painter().layout_no_wrap(text.to_string(), font, color).size().x;
+    Some(if full <= room {
+        ui.add(egui::Label::new(rich).selectable(false))
+    } else {
+        ui.add_sized([room, 16.0], egui::Label::new(rich).truncate().selectable(false))
+    })
 }
 
 /// The statistics the status bar shows for a selection of more than one cell, left to right: Average, Count,

@@ -57,8 +57,10 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
             false,
         )
     } else if let Some(path) = str_param(p, "path") {
-        // Already open? Switch to it.
-        if let Some(i) = s.documents().iter().position(|d| d.path.as_deref() == Some(path)) {
+        // Already open? Switch to it, even when the second spelling names the same file another
+        // way (`.\book.xlsx`, a symlink, different Windows casing) — the file list keeps one row
+        // per path, so one workbook must serve every spelling.
+        if let Some(i) = s.documents().iter().position(|d| d.path.as_deref().is_some_and(|open| same_file(open, path))) {
             s.set_active(i);
             return Ok(json!({"index": i, "alreadyOpen": true}));
         }

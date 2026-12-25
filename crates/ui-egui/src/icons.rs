@@ -166,6 +166,8 @@ pub enum Icon {
     Back,
     NewFile,
     OpenFolder,
+    /// Open in a new window: a small window outline with a plus at its top-right corner.
+    NewWindow,
     Info,
     Print,
     /// Quick Analysis: a small table with a spark.
@@ -304,6 +306,36 @@ pub fn paint_accent(p: &Painter, rect: Rect, icon: Icon, c: Color32, accent: Opt
 /// Draws `icon` on the sheet, which stays white in both themes, so with the light palette.
 pub fn paint_on_sheet(p: &Painter, rect: Rect, icon: Icon, c: Color32) {
     paint_with(p, rect, icon, c, &Palette::of(&Tokens::light()));
+}
+
+/// A five-pointed star for the favourite buttons: an outline for a file that is not a favourite
+/// yet, filled for one that is (and for favourite rows). Outer points at radius 6.2, inner ones
+/// at 2.7, around (8, 8).
+fn star(g: &G, c: Color32, filled: bool) {
+    let mut pts = Vec::with_capacity(10);
+    for i in 0..10 {
+        let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+        let radius = if i % 2 == 0 { 6.2 } else { 2.7 };
+        pts.push((8.0 + radius * angle.cos(), 8.0 + radius * angle.sin()));
+    }
+    if filled {
+        // Ten triangles around the centre (each convex; a star itself is not).
+        let centre = (8.0, 8.0);
+        for i in 0..10 {
+            g.poly(&[centre, pts[i], pts[(i + 1) % 10]], c);
+        }
+    } else {
+        g.closed(&pts, c, 1.15);
+    }
+}
+
+/// Paints the favourite button's star into `rect`: an outline for a file that is not a favourite
+/// yet, a filled star for one that is (and for favourite rows). The star is square, centred.
+pub fn paint_star(p: &Painter, rect: Rect, c: Color32, filled: bool) {
+    let side = rect.width().min(rect.height());
+    let r = Rect::from_center_size(rect.center(), vec2(side, side));
+    let g = G { p, r, s: side / 16.0 };
+    star(&g, c, filled);
 }
 
 /// Draws `icon` into `rect` (square-ish), in colour `c`, with palette `pal`.
@@ -862,6 +894,14 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
         Icon::OpenFolder => {
             g.line(&[(13.0, 6.5), (13.0, 4.5), (7.5, 4.5), (6.0, 3.0), (1.5, 3.0), (1.5, 13.0)], c, 1.1);
             g.line(&[(1.5, 13.0), (4.0, 7.0), (15.0, 7.0), (12.5, 13.0), (1.5, 13.0)], c, 1.1);
+        }
+        Icon::NewWindow => {
+            // A window with a plus at its top-right corner.
+            g.line(&[(2.5, 4.5), (2.5, 13.5), (11.5, 13.5), (11.5, 8.5)], c, 1.15);
+            g.line(&[(2.5, 4.5), (8.5, 4.5)], c, 1.15);
+            g.line(&[(2.5, 7.0), (11.5, 7.0)], c, 1.0);
+            g.line(&[(10.75, 2.5), (15.0, 2.5)], c, 1.2);
+            g.line(&[(12.875, 0.375), (12.875, 4.625)], c, 1.2);
         }
         Icon::Info => {
             g.circle(8.0, 8.0, 6.5, None, Some(c));

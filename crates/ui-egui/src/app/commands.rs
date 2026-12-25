@@ -80,7 +80,36 @@ impl SheetApp {
             }
             params["fitZoomMultiplier"] = json!(f64::from(crate::grid::COMPACT_DISPLAY_SCALE) / f64::from(crate::grid::DISPLAY_SCALE));
         }
+        // `setting.yaml` is read again before each open, so an edited row template or
+        // `local.display.warning-mdi` takes effect on the next file opened without a restart.
+        if id == "file.open" {
+            self.reload_file_memory_settings();
+        }
         let r = self.session.run(id, params);
+        if r.is_ok() {
+            // Windows that should be native windows of their own (see `doc_windows`): View › New
+            // Window and File › New. A file opened takes over the window in use instead, and
+            // the file list's new-window button marks a history file it opens the same way.
+            match id {
+                "view.newWindow" => {
+                    if let Some(window) = r.as_ref().ok().and_then(|v| v.get("window")).and_then(Json::as_u64) {
+                        self.detach_native_window(window);
+                    }
+                }
+                "file.new" => {
+                    if let Some(window) = self.session.active_window() {
+                        self.detach_native_window(window);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // `local.display.warning-mdi: false`: `file.open` reports the open-time warnings as a
+        // message box (a `UiRequest::Message`). Skip that box; `show_open_warnings` still puts the
+        // warnings in the non-blocking notice bar above the sheet. Other messages are untouched.
+        if id == "file.open" && !self.file_list.formats().warning_mdi {
+            self.session.ui_requests.retain(|req| !matches!(req, UiRequest::Message(_)));
+        }
         if let Some(from) = zoom_from {
             crate::grid::Trace::keep_through_zoom(self, from);
         }
@@ -389,6 +418,70 @@ impl SheetApp {
                 self.clear_recent_backstage_metadata();
                 Ok(Json::Null)
             }
+            "ui.fileList" => Ok(self.file_list_json()),
+            "ui.fileList.open" => (|| -> Result<Json, String> {
+                if let Some(doc) = p.get("doc").and_then(Json::as_u64) {
+                    self.file_list_activate(doc)?;
+                } else if let Some(path) = p.get("path").and_then(Json::as_str) {
+                    // The default matches a click on the item: the current window shows the file.
+                    // `"in": "new"` is the window-with-plus button (a new window).
+                    match p.get("in").and_then(Json::as_str) {
+                        None | Some("current") => self.file_list_open_in_current(path)?,
+                        Some("new") => self.file_list_open_in_new_window(path)?,
+                        Some(other) => return Err(format!("`in` must be \"current\" or \"new\", not {other:?}")),
+                    }
+                } else {
+                    return Err("missing `doc` or `path`".into());
+                }
+                Ok(self.file_list_json())
+            })(),
+            "ui.fileList.close" => {
+                let doc = if let Some(doc) = p.get("doc").and_then(Json::as_u64) {
+                    Some(doc)
+                } else if let Some(path) = p.get("path").and_then(Json::as_str) {
+                    let key = crate::file_memory::path_key(path);
+                    self.file_open_entries()
+                        .into_iter()
+                        .find(|e| e.path.as_deref().is_some_and(|p| crate::file_memory::path_key(p) == key))
+                        .map(|e| e.doc)
+                } else {
+                    None
+                };
+                let Some(doc) = doc else { return Some(Err("no open file matches `doc` or `path`".into())) };
+                match self.file_list_close_document(doc) {
+                    Ok(result) => {
+                        let mut snapshot = self.file_list_json();
+                        if let Some(obj) = snapshot.as_object_mut() {
+                            obj.insert("closed".into(), result.get("closed").cloned().unwrap_or(Json::Bool(true)));
+                            if let Some(dirty) = result.get("dirty") {
+                                obj.insert("dirty".into(), dirty.clone());
+                            }
+                        }
+                        Ok(snapshot)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "ui.fileList.forget" => {
+                let Some(path) = p.get("path").and_then(Json::as_str) else { return Some(Err("missing `path`".into())) };
+                self.file_list_forget(path);
+                self.sync_file_memory();
+                Ok(self.file_list_json())
+            }
+            "ui.fileList.clearHistory" => {
+                self.file_list_clear_history();
+                self.sync_file_memory();
+                Ok(self.file_list_json())
+            }
+            "ui.fileList.favourite" => {
+                let Some(path) = p.get("path").and_then(Json::as_str) else { return Some(Err("missing `path`".into())) };
+                Ok(self.file_list_add_favourite(path))
+            }
+            "ui.fileList.unfavourite" => {
+                let Some(path) = p.get("path").and_then(Json::as_str) else { return Some(Err("missing `path`".into())) };
+                Ok(self.file_list_remove_favourite(path))
+            }
+            "ui.fileList.toggle" => Ok(self.file_list_toggle(p.get("collapsed").and_then(Json::as_bool))),
             "ui.dialog" => {
                 let name = p.get("name").and_then(Json::as_str).unwrap_or("");
                 self.open_dialog(name, p.clone());
@@ -446,6 +539,9 @@ impl SheetApp {
     pub fn after_engine(&mut self) {
         // The requests belong to the window the command left active.
         self.follow_active_window();
+        // Opening, Save As and closing may have changed which files are open; memory.yaml keeps
+        // the same order and de-duplicates by path.
+        self.sync_file_memory();
         self.prune_selected_object();
         self.prune_views();
         for req in self.session.take_ui_requests() {

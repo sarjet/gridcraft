@@ -156,6 +156,7 @@ pub fn inspect(app: &SheetApp, ctx: &egui::Context) -> Json {
         "dialog": app.dialog.as_ref().map(|d| json!({"name": d.name, "title": d.title, "values": d.values, "tab": d.tab})),
         "backstage": app.backstage.as_ref().map(|b| b.page.id()),
         "message": app.message.as_ref().map(|(t, m)| json!({"title": t, "text": m})),
+        "fileList": app.file_list_json(),
         "selectedObject": app.selected_object,
         // The id when the selection is a chart, as before `selectedObject`.
         "selectedChart": app.selected_chart(),
@@ -327,6 +328,32 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
                 ),
                 ("ui.backstage", "File (Backstage view)", "{page?: home|new|open|info|saveAs|print|export|options|account|close}"),
                 ("ui.clearRecentFiles", "Clear recent files", ""),
+                (
+                    "ui.fileList",
+                    "Open and history files",
+                    "{} → {attached, opened: [{doc, path, label, name, dir, active, dirty}], history: [{path, label, name, dir}], settings: {opened, history}, error, collapsed, pendingReplace, hint: {name, dir}|null, hintPath}: the left file list, read from memory.yaml/setting.yaml; rows are grouped by directory and each has a name line and a gray dir line",
+                ),
+                (
+                    "ui.fileList.open",
+                    "Open a listed file",
+                    "{doc} activates an open workbook; {path, in?: current|new} opens a file: \"current\" (the default, as clicking the item) brings it forward if open, else closes the current window's workbook (asking Save Changes when dirty) and opens the file there; \"new\" opens it in a new window. → the file list",
+                ),
+                (
+                    "ui.fileList.close",
+                    "Close a listed file",
+                    "{doc} | {path} → the file list plus {closed, dirty}; a dirty workbook opens the Save Changes dialog unless forced through File › Close",
+                ),
+                (
+                    "ui.fileList.forget",
+                    "Forget a history file",
+                    "{path} removes every history row for that path and saves memory.yaml → the file list",
+                ),
+                ("ui.fileList.clearHistory", "Clear file history", "{} empties memory.yaml's history → the file list"),
+                (
+                    "ui.fileList.toggle",
+                    "Collapse or expand the file list",
+                    "{collapsed?: bool} (toggles without it) → the file list; the collapsed strip keeps a small Expand file list button",
+                ),
                 (
                     "ui.printSettings",
                     "Print Settings",
