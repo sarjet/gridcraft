@@ -1063,7 +1063,10 @@ impl Dialog {
                 d
             }
             "find" => {
-                let mut d = Dialog::custom("find", "Find and Replace", json!({"what": "", "with": "", "within": "sheet", "lookIn": "formulas"}));
+                // Ctrl+F / Ctrl+H pass the text of the cell the cursor is on as `what` (see
+                // `ribbon::shortcuts::open_find`); a plain open starts with an empty box.
+                let what = p("what").as_str().unwrap_or("").to_string();
+                let mut d = Dialog::custom("find", "Find and Replace", json!({"what": what, "with": "", "within": "sheet", "lookIn": "formulas"}));
                 d.tab = if p("replace").as_bool() == Some(true) { "Replace".into() } else { "Find".into() };
                 d
             }

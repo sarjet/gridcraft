@@ -38,11 +38,11 @@ pub fn shortcut(app: &mut SheetApp, key: Key, m: Modifiers) {
         }
         Key::F if shift => Some(("data.filter", json!({}))),
         Key::F => {
-            app.open_dialog("find", json!({}));
+            open_find(app, false);
             None
         }
         Key::H => {
-            app.open_dialog("find", json!({"replace": true}));
+            open_find(app, true);
             None
         }
         Key::G => {
@@ -107,6 +107,30 @@ pub fn shortcut(app: &mut SheetApp, key: Key, m: Modifiers) {
         app.run_or_alert(id, p);
         app.grid.ensure_visible = true;
     }
+}
+
+/// Ctrl+F / Ctrl+H: Find and Replace opens with the text of the cell the cursor is on already in
+/// "Find what" (as Excel does) and the whole text selected, so typing replaces it. The text is
+/// what Find reads there: a formula's text, otherwise the text shown in the cell. A cell holding
+/// more than 255 characters (Excel's limit for the box) contributes its first 255.
+fn open_find(app: &mut SheetApp, replace: bool) {
+    use gridcraft_engine::display;
+    let text = app
+        .session
+        .active()
+        .and_then(|doc| {
+            let sh = doc.wb.active()?;
+            let c = doc.selection.active;
+            let cell = sh.cell(c)?;
+            Some(if cell.formula.is_some() && !display::formula_hidden(&doc.wb, sh, c) {
+                cell.input_text()
+            } else {
+                display::cell_text(&doc.wb, sh, c)
+            })
+        })
+        .unwrap_or_default();
+    let text: String = text.chars().take(255).collect();
+    app.open_dialog("find", json!({"replace": replace, "what": text}));
 }
 
 /// Whether the selection is a single area.

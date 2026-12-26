@@ -19,22 +19,62 @@ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
             crate::ribbon::shortcut(app, key, m);
         }
     }
+    // Ctrl+F (Cmd+F) and Ctrl+H (Cmd+H) work while the dialog is open too: the grid's keyboard
+    // handling is off then, so the dialog reads them itself and puts the caret back in "Find
+    // what" (the Replace tab for Ctrl+H) — after a click on the sheet or after Enter took it away.
+    let shortcut = ui.input_mut(|i| {
+        [(Modifiers::COMMAND, Key::F), (Modifiers::COMMAND, Key::H), (Modifiers::COMMAND | Modifiers::SHIFT, Key::H)]
+            .into_iter()
+            .find(|&(m, key)| i.consume_key(m, key))
+            .map(|(_, key)| key != Key::F)
+    });
+    let mut focus_what = false;
+    if let Some(replace) = shortcut {
+        d.tab = if replace { "Replace".into() } else { "Find".into() };
+        focus_what = true;
+    }
+    // Find Next (or Enter) leaves the caret in "Find what", so the search can be edited and tried
+    // again at once. Kept pending while the "not found" message is up (the message box owns the
+    // keyboard then) and until the field really has the focus, which a modal closing can clear.
+    let refocus = d.values.get("refocus").and_then(|v| v.as_bool()) == Some(true) && app.message.is_none();
+    if refocus {
+        focus_what = true;
+    }
+    let lang = app.ui.language;
+    let position = app.name_box_text();
     ui.horizontal(|ui| {
         for tab in ["Find", "Replace"] {
             if ui.selectable_label(d.tab == tab, tab).clicked() {
                 d.tab = tab.into();
             }
         }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Where the cursor is: the reference shown in the Name Box, live as the selection moves.
+            ui.label(lang.tr_fill("Current cell: {cell}", &[("cell", &position)]));
+        });
     });
     let mut what = d.values.get("what").and_then(Json::as_str).unwrap_or("").to_string();
     let mut with = d.values.get("with").and_then(Json::as_str).unwrap_or("").to_string();
+    // A pasted search text usually brings surrounding whitespace along (a copy of a cell or a
+    // path); search its trimmed form. The box keeps what was typed and `with` is left as it is.
+    let search = what.trim().to_string();
+    let what_chars = what.chars().count();
     ui.horizontal(|ui| {
         let label = ui.label("Find what:");
         let r = ui.add(egui::TextEdit::singleline(&mut what).desired_width(260.0)).labelled_by(label.id);
+        let had_focus = r.has_focus();
         // Like Excel, the cursor starts in "Find what" - asked for once, so clicking another field still works.
-        if !d.values.contains_key("focused") {
-            r.request_focus();
+        let initial = !d.values.contains_key("focused");
+        if initial {
             d.values.insert("focused".into(), json!(true));
+        }
+        if initial || focus_what {
+            // The whole text is selected, so typing or pasting replaces it, as in Excel.
+            r.request_focus();
+            select_entire_field(ui.ctx(), r.id, what_chars);
+        }
+        if refocus && had_focus {
+            d.values.remove("refocus");
         }
     });
     if d.tab == "Replace" {
@@ -70,7 +110,7 @@ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
     } else {
         "sheet"
     };
-    let base = json!({"what": what, "matchCase": case, "wholeCell": whole, "within": within});
+    let base = json!({"what": search, "matchCase": case, "wholeCell": whole, "within": within});
     ui.horizontal(|ui| {
         if d.tab == "Replace" {
             if ui.button("Replace All").clicked() {
@@ -98,8 +138,15 @@ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
         if ui.button("Find Next").clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
             if let Err(e) = app.run("edit.find", base.clone()) {
                 app.message = Some(("Find and Replace".into(), crate::clean_error(&e)));
+                // Use up the very Enter that ran this failed search: the message box is drawn
+                // after the dialogs and would take that same key as "OK", closing the message
+                // before it was ever seen.
+                ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, .. })));
             }
             app.grid.ensure_visible = true;
+            // Back in "Find what" on the next frame, also after a "not found" (the caret stays
+            // there while the message is up, so the search can be corrected when it is gone).
+            d.values.insert("refocus".into(), json!(true));
         }
     });
     if let Some(r) = &d.result
@@ -124,6 +171,16 @@ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
                 }
             }
         });
+    }
+}
+
+/// Selects all `chars` characters of a text field (`id`), so that typing or pasting replaces it.
+fn select_entire_field(ctx: &egui::Context, id: egui::Id, chars: usize) {
+    use egui::text::CCursor;
+    use egui::text_selection::CCursorRange;
+    if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {
+        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(chars))));
+        state.store(ctx, id);
     }
 }
 

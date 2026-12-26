@@ -118,6 +118,13 @@ pub struct FileList {
     memory_seen: Option<String>,
     /// When the two files were last looked at (monotonic ms), for the reload poll.
     config_checked_at: f64,
+    /// `path_key` memo for the paths the pane formats every frame. Canonicalising a path touches
+    /// the filesystem; the pane shows the same few paths frame after frame, so each is resolved
+    /// once. Entries are only added (paths do not change their identity while the app runs).
+    path_keys: std::cell::RefCell<HashMap<String, String>>,
+    /// An edit to memory.yaml brought a history in from disk that may name an open workbook: the
+    /// next history sync must look even if the open documents did not change.
+    history_external: bool,
 }
 
 impl FileList {
@@ -306,6 +313,9 @@ impl SheetApp {
             let memory = file_memory::parse_memory(&text);
             self.file_list.history = memory.history;
             self.file_list.favourite = memory.favourite;
+            // The history just came from disk and may name an open workbook: the next sync has to
+            // look even though the open documents themselves did not change.
+            self.file_list.history_external = true;
             // A width edited in the file resizes the pane; our own writes always store the rounded
             // width that is in effect, so they never move it.
             if let Some(width) = memory.filespace_width
@@ -346,6 +356,16 @@ impl SheetApp {
             return;
         }
         let current: Vec<(u64, Option<String>)> = self.session.documents().iter().map(|d| (d.uid, d.path.clone())).collect();
+        // Fast path: the open documents are exactly the ones the last pass saw, and no history was
+        // read from memory.yaml since — so no document closed, appeared or changed its path and
+        // the open paths are already out of the history. Nothing to do (this runs every frame).
+        if !self.file_list.history_external
+            && current.len() == self.file_list.seen.len()
+            && current.iter().all(|(uid, path)| self.file_list.seen.get(uid) == Some(path))
+        {
+            return;
+        }
+        self.file_list.history_external = false;
         let old = std::mem::take(&mut self.file_list.seen);
         let before = self.file_list.history.clone();
         // A document that closed or was Save As'd away leaves its old path in history.
@@ -405,7 +425,7 @@ impl SheetApp {
             let (key, path, name, dir, label) = match &doc.path {
                 Some(path) => {
                     let (name, dir) = format.lines(path);
-                    (file_memory::path_key(path), Some(path.clone()), name, dir, format.label(path))
+                    (self.key_of(path), Some(path.clone()), name, dir, format.label(path))
                 }
                 None => {
                     let name = doc.display_title();
@@ -423,7 +443,7 @@ impl SheetApp {
             }
         }
         group_by_directory(out, |e| match &e.path {
-            Some(path) => directory_key(path),
+            Some(path) => self.dir_key_of(path),
             None => format!("\u{0}untitled-{}", e.doc),
         })
     }
@@ -431,19 +451,19 @@ impl SheetApp {
     /// The history rows shown in the pane: most recent first, one per path, leaving out paths
     /// that are open now (they are in the open list above), grouped by directory.
     pub fn file_history_entries(&self) -> Vec<HistoryEntry> {
-        let open: HashSet<String> = self.session.documents().iter().filter_map(|d| d.path.as_deref()).map(file_memory::path_key).collect();
+        let open: HashSet<String> = self.session.documents().iter().filter_map(|d| d.path.as_deref()).map(|p| self.key_of(p)).collect();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         let format = &self.file_list.formats.history;
         for path in &self.file_list.history {
-            let key = file_memory::path_key(path);
+            let key = self.key_of(path);
             if open.contains(&key) || !seen.insert(key) {
                 continue;
             }
             let (name, dir) = format.lines(path);
             out.push(HistoryEntry { path: path.clone(), label: format.label(path), name, dir });
         }
-        group_by_directory(out, |e| directory_key(&e.path))
+        group_by_directory(out, |e| self.dir_key_of(&e.path))
     }
 
     /// The pinned favourite rows at the bottom of the pane: memory.yaml's `favourite` list in
@@ -455,7 +475,7 @@ impl SheetApp {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for path in &self.file_list.favourite {
-            if !seen.insert(file_memory::path_key(path)) {
+            if !seen.insert(self.key_of(path)) {
                 continue;
             }
             let (name, dir) = format.lines(path);
@@ -466,8 +486,24 @@ impl SheetApp {
 
     /// Whether `path` (under any spelling) is a favourite.
     pub fn file_list_is_favourite(&self, path: &str) -> bool {
+        let key = self.key_of(path);
+        self.file_list.favourite.iter().any(|entry| self.key_of(entry) == key)
+    }
+
+    /// `path_key(path)`, memoised for the paths the pane formats every frame (the filesystem
+    /// lookup behind a canonical key is only done the first time a spelling is seen).
+    fn key_of(&self, path: &str) -> String {
+        if let Some(key) = self.file_list.path_keys.borrow().get(path) {
+            return key.clone();
+        }
         let key = file_memory::path_key(path);
-        self.file_list.favourite.iter().any(|entry| file_memory::path_key(entry) == key)
+        self.file_list.path_keys.borrow_mut().insert(path.to_string(), key.clone());
+        key
+    }
+
+    /// The directory grouping key of `path` (`directory_key`), memoised the same way.
+    fn dir_key_of(&self, path: &str) -> String {
+        self.key_of(&file_memory::format_entry("{dir}", path))
     }
 
     /// Stars `path`: appends it to the end of the favourite list and writes memory.yaml. A path
@@ -670,13 +706,6 @@ fn preview_of_entry(name: &str, dir: Option<&str>, path: Option<&str>) -> Previe
     (name, dir, path.map(str::to_string))
 }
 
-/// Directory identity of a file path: the canonical key of its directory, so different spellings
-/// of the same folder group together.
-fn directory_key(path: &str) -> String {
-    let dir = file_memory::format_entry("{dir}", path);
-    file_memory::path_key(&dir)
-}
-
 /// Stable grouping: groups appear in the order of their first entry, and the entries of a group
 /// keep their original relative order. This is what makes files of one directory adjacent without
 /// losing the recent-first order the history (or document order the open list) arrived in.
@@ -741,8 +770,9 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     if poll_now - app.file_list.config_checked_at >= CONFIG_POLL_MS {
         app.file_list.config_checked_at = poll_now;
         app.poll_file_config(ui);
+        // Wake the app for the next look (and only then: no timer when nothing is pending).
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(CONFIG_POLL_MS as u64));
     }
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(CONFIG_POLL_MS as u64));
     // `local.display.filespace.hidetime`: collapse the pane after that long without the pointer
     // in it (0 keeps it open), and open a folded pane again as the pointer moves into the file
     // area — the strip it folded into, or where the pane was. The rectangle is the pane's from
@@ -810,7 +840,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     let mut hovered: Option<Preview> = None;
     let mut collapse = false;
     let mut rows: Vec<(Rect, Preview)> = Vec::new();
-    let favourite_keys: HashSet<String> = app.file_list.favourite.iter().map(|p| file_memory::path_key(p)).collect();
+    let favourite_keys: HashSet<String> = app.file_list.favourite.iter().map(|p| app.key_of(p)).collect();
 
     let dock_right = app.file_list.formats.filespace.dock == Dock::Right;
     let panel = if dock_right { egui::Panel::right(("gridcraft_file_list", true)) } else { egui::Panel::left(("gridcraft_file_list", false)) };
@@ -839,12 +869,12 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                     empty_note(ui, lang.tr("No open files"));
                 }
                 for e in &open_entries {
-                    let key = e.path.as_deref().map(file_memory::path_key).unwrap_or_else(|| format!("\u{0}untitled-{}", e.doc));
+                    let key = e.path.as_deref().map(|p| app.key_of(p)).unwrap_or_else(|| format!("\u{0}untitled-{}", e.doc));
                     let path = e.path.as_deref().unwrap_or("");
                     let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
                     let close_tip = lang.tr_fill("Close {file}", &[("file", &e.name)]);
                     // A workbook without a file yet has nothing to pin.
-                    let favourited = e.path.as_deref().is_some_and(|p| favourite_keys.contains(&file_memory::path_key(p)));
+                    let favourited = e.path.as_deref().is_some_and(|p| favourite_keys.contains(&app.key_of(p)));
                     let fav_tip = e.path.as_ref().map(|_| {
                         if favourited {
                             lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)])
@@ -892,10 +922,10 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                     empty_note(ui, lang.tr("No file history yet."));
                 }
                 for e in &history_entries {
-                    let key = file_memory::path_key(&e.path);
+                    let key = app.key_of(&e.path);
                     let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
                     let close_tip = lang.tr_fill("Remove {file} from history", &[("file", &e.name)]);
-                    let favourited = favourite_keys.contains(&file_memory::path_key(&e.path));
+                    let favourited = favourite_keys.contains(&app.key_of(&e.path));
                     let fav_tip = if favourited {
                         lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)])
                     } else {
@@ -939,7 +969,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                     empty_note(ui, lang.tr("No favourite files yet."));
                 }
                 for e in &favourite_entries {
-                    let key = file_memory::path_key(&e.path);
+                    let key = app.key_of(&e.path);
                     let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
                     let fav_tip = lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)]);
                     let preview = preview_of_entry(&e.name, e.dir.as_deref(), Some(&e.path));
@@ -1023,7 +1053,9 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(left.ceil() as u64));
         }
     }
-    let preview = hovered.or_else(|| app.file_list_preview());
+    // The open rows were built above: the active one is the fallback preview of the status bar,
+    // so this frame does not build them a second time.
+    let preview = hovered.or_else(|| open_entries.iter().find(|e| e.active).map(|e| preview_of_entry(&e.name, e.dir.as_deref(), e.path.as_deref())));
     app.file_list.hint_name = preview.as_ref().map(|(name, _, _)| name.clone());
     app.file_list.hint_dir = preview.as_ref().and_then(|(_, dir, _)| dir.clone());
     app.file_list.hint_path = preview.and_then(|(_, _, path)| path);
