@@ -254,10 +254,13 @@ pub(crate) fn open_read(path: &str) -> Result<std::fs::File, String> {
     result.map_err(|e| format!("{path}: {e}"))
 }
 
-/// Pin the save's parent directory before creating its temporary file. Both creation and
-/// rename are relative to this same handle, even if its ambient path is replaced meanwhile.
+/// Pin the save's parent directory before creating its temporary file. Creation, and the rename
+/// on Unix, are relative to this same handle even if its ambient path is replaced meanwhile.
+/// Also returns the absolute target path: on Windows the rename falls back to it for mapped
+/// network drives and UNC shares, where a handle-relative rename cannot be built (see
+/// `io::atomic_write`).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn write_parent(path: &str, roots: Option<&AutomationRoots>) -> Result<(cap_std::fs::Dir, OsString), String> {
+pub(crate) fn write_parent(path: &str, roots: Option<&AutomationRoots>) -> Result<(cap_std::fs::Dir, OsString, std::path::PathBuf), String> {
     // Path::file_name normalizes these final components before splitting off the parent.
     if matches!(path.rsplit(std::path::is_separator).next(), Some("" | "." | "..")) {
         return Err(format!("{path}: not a file path"));
@@ -275,13 +278,13 @@ pub(crate) fn write_parent(path: &str, roots: Option<&AutomationRoots>) -> Resul
                 .strip_prefix(&root.resolved)
                 .map_err(|_| format!("automation path rejected: outside the write root {}: {path}", root.shown.display()))?
                 .join(name);
-            parent_in(&root.dir, &relative)
+            parent_in(&root.dir, &relative).map(|(dir, name)| (dir, name, absolute))
         }
         None => {
             let absolute = std::path::absolute(path).map_err(|e| format!("{path}: {e}"))?;
             let name = absolute.file_name().ok_or_else(|| format!("{path}: not a file path"))?.to_os_string();
             let parent = absolute.parent().ok_or_else(|| format!("{path}: no parent directory"))?;
-            cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority()).map(|dir| (dir, name))
+            cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority()).map(|dir| (dir, name, absolute))
         }
     };
     result.map_err(|e| format!("{path}: {e}"))

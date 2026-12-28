@@ -1131,7 +1131,7 @@ pub fn read_file(path: &str) -> Result<Vec<u8>> {
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     script_sandbox_check(path)?;
     let roots = crate::file_access::current();
-    let (dir, name) = crate::file_access::write_parent(path, roots.as_deref()).map_err(EngineError::Other)?;
+    let (dir, name, target) = crate::file_access::write_parent(path, roots.as_deref()).map_err(EngineError::Other)?;
     let metadata = dir.metadata(&name).or_else(|err| {
         // A desktop save may replace a symlink to a file outside its immediate parent.
         // Only follow that link with ambient authority when no automation roots are active.
@@ -1141,7 +1141,7 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
             Err(err)
         }
     });
-    atomic_write(&dir, &name, bytes, metadata).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    atomic_write(&dir, &name, bytes, metadata, &target).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
 
 /// Each save owns an exclusively created, unpredictable temporary name. A stale temporary
@@ -1152,8 +1152,10 @@ fn atomic_write(
     name: &std::ffi::OsStr,
     bytes: &[u8],
     metadata: std::io::Result<cap_std::fs::Metadata>,
+    target: &std::path::Path,
 ) -> std::io::Result<()> {
     use std::io::Write;
+    let _ = target;
     let prior_meta = match metadata {
         Ok(meta) => Some(meta),
         // Only an absent leaf is new. A dangling or unresolvable symlink is not permission
@@ -1224,9 +1226,32 @@ fn atomic_write(
         .and_then(|()| file.sync_all().or_else(|e| if full_sync_unsupported(&e) { Ok(()) } else { Err(e) }));
     // Close before rename, including on Windows; no other attempt ever owns this name.
     drop(file);
-    let result = result.and_then(|()| dir.rename(&tmp, dir, name));
-    if result.is_err() {
-        let _ = dir.remove_file(&tmp);
+    let mut result = result;
+    // On Windows the rename goes through the pinned directory handle first. cap-std's Windows
+    // rename builds its paths from `GetFinalPathNameByHandle`: for a mapped network drive (and
+    // for any UNC path) that reports `\\?\UNC\server\share\...`, and after the usual prefix
+    // stripping `UNC\...` is a relative path — the rename fails with os error 3, "the system
+    // cannot find the path specified" (reported saving to `Z:\DiagnosticConfig参考.xlsx`). Fall
+    // back to renaming the absolute path the save was asked for with `std::fs::rename`, which
+    // handles local, mapped and UNC paths alike; and remove the temporary file by that path too
+    // (the handle-relative removal fails the same way on those shares).
+    #[cfg(windows)]
+    if result.is_ok() {
+        let tmp_path = target.with_file_name(&tmp);
+        result = dir.rename(&tmp, dir, name);
+        if result.is_err() {
+            result = std::fs::rename(&tmp_path, target);
+            if result.is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        result = result.and_then(|()| dir.rename(&tmp, dir, name));
+        if result.is_err() {
+            let _ = dir.remove_file(&tmp);
+        }
     }
     // The held directory remains the authority for the best-effort directory flush.
     #[cfg(unix)]

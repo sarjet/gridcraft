@@ -867,7 +867,7 @@ impl LockedLines {
         if own.is_none() && !locked(gridcraft_model::StyleId::DEFAULT) {
             return true;
         }
-        let plain = stored.iter().filter(|k| !cross.get(k).is_some_and(|x| x.style.is_some())).count();
+        let plain = stored.iter().filter(|k| cross.get(k).is_none_or(|x| x.style.is_none())).count();
         plain as u32 == self.plain_count
     }
 }

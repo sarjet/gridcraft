@@ -493,7 +493,7 @@ fn print_area(s: &mut Session, p: &Json) -> Result<Json> {
     let explicit_sheet = p.get("sheet").filter(|v| !v.is_null());
     if let Some(sheet) = explicit_sheet
         && !sheet.is_string()
-        && !sheet.as_u64().is_some_and(|i| usize::try_from(i).is_ok())
+        && sheet.as_u64().is_none_or(|i| usize::try_from(i).is_err())
     {
         return Err(bad(CMD, "`sheet` must be a sheet name or zero-based index"));
     }

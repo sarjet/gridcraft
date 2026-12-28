@@ -622,11 +622,7 @@ fn format_cells(s: &mut Session, p: &Json) -> Result<Json> {
     };
     if let Some(fields) = patch.as_object_mut() {
         if let Some(id) = fields.get("xlsx_builtin_num_fmt").filter(|id| !id.is_null()) {
-            if !id
-                .as_u64()
-                .and_then(|id| u32::try_from(id).ok())
-                .is_some_and(|id| NumFmt::default().with_xlsx_builtin_id(id).xlsx_builtin_id().is_some())
-            {
+            if id.as_u64().and_then(|id| u32::try_from(id).ok()).is_none_or(|id| NumFmt::default().with_xlsx_builtin_id(id).xlsx_builtin_id().is_none()) {
                 return Err(bad("home.formatCells", "xlsxBuiltinNumFmt must be a locale-dependent XLSX ID (27–36 or 50–58) or null"));
             }
             match fields.get("num_fmt").and_then(Json::as_str) {
