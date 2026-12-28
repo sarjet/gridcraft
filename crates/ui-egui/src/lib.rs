@@ -47,6 +47,7 @@ pub mod frame;
 pub mod framework;
 pub mod function_library;
 pub mod grid;
+pub mod history_panel;
 pub mod i18n;
 pub mod icons;
 pub mod keymap;
@@ -61,6 +62,7 @@ pub mod paper_view;
 pub mod pivot_pane;
 pub mod printing;
 pub mod quick_analysis;
+pub mod reload_watch;
 pub mod ribbon;
 pub mod selection_glide;
 mod sparkcache;
@@ -277,6 +279,10 @@ pub struct SheetApp {
     /// and hidden unless the desktop shell attached a memory folder, so tests and the web don't
     /// read or write next to the executable.
     pub file_list: file_sidebar::FileList,
+    /// The operation history panel (the active workbook's undo/redo steps, newest first).
+    pub history_panel: history_panel::HistoryPanel,
+    /// Open files watched for saves made by another program, and the status bar's reload hint.
+    pub reload_watch: reload_watch::ReloadWatch,
     /// Dismissible info bar under the ribbon (open-time notices).
     pub notice: Option<Notice>,
     pub services: Services,

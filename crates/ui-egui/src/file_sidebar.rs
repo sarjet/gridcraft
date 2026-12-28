@@ -21,6 +21,7 @@ use serde_json::{Value as Json, json};
 
 use crate::SheetApp;
 use crate::file_memory::{self, Dock, Formats, Memory};
+use crate::history_panel::{TOGGLE_GAP, TOGGLE_W};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens};
 
@@ -68,6 +69,12 @@ pub struct FavouriteEntry {
     pub label: String,
     pub name: String,
     pub dir: Option<String>,
+    /// `fontcolor` from `setting.yaml`'s `favourite.list` (`#rrggbb` as RGB), when configured.
+    pub font_color: Option<[u8; 3]>,
+    /// `backcolor` from `setting.yaml`'s `favourite.list`, when configured.
+    pub back_color: Option<[u8; 3]>,
+    /// Pinned by `setting.yaml`'s `favourite.list` (rather than starred in `memory.yaml`).
+    pub from_config: bool,
 }
 
 /// The status bar preview: the item's formatted name, its directory (when it has one) and the
@@ -326,6 +333,12 @@ impl SheetApp {
         }
     }
 
+    /// Sets the config poll due on the next frame (tests and `ui.fileList.reloadConfig`): an edit
+    /// written to `setting.yaml` is then read at the next draw instead of at the next 400 ms tick.
+    pub fn force_config_poll(&mut self) {
+        self.file_list.config_checked_at = 0.0;
+    }
+
     /// Forgets the panel sizes egui remembers for the file list (both dock sides, the expanded
     /// list and the folded strip), so the next draw starts from `file_list.width`.
     fn forget_panel_sizes(&self, ui: &egui::Ui) {
@@ -466,28 +479,60 @@ impl SheetApp {
         group_by_directory(out, |e| self.dir_key_of(&e.path))
     }
 
-    /// The pinned favourite rows at the bottom of the pane: memory.yaml's `favourite` list in
-    /// the order the files were starred (a newly starred file goes at the end), formatted with
-    /// setting.yaml's `local.favourite` name/dir templates. Favourites stay listed even when the
-    /// same file is open or in the history above.
+    /// The pinned favourite rows at the bottom of the pane: first the files `setting.yaml`'s
+    /// `local.favourite.list` matches (with their configured `fontcolor`/`backcolor`), then
+    /// memory.yaml's `favourite` list in the order the files were starred (a newly starred file
+    /// goes at the end), formatted with setting.yaml's `local.favourite` name/dir templates.
+    /// Favourites stay listed even when the same file is open or in the history above.
     pub fn file_favourite_entries(&self) -> Vec<FavouriteEntry> {
         let format = &self.file_list.formats.favourite;
         let mut seen = HashSet::new();
         let mut out = Vec::new();
+        if let Some(dir) = &self.file_list.dir {
+            for file in file_memory::favourite_files(&self.file_list.formats, dir) {
+                if !seen.insert(self.key_of(&file.path)) {
+                    continue;
+                }
+                let (name, dir) = format.lines(&file.path);
+                out.push(FavouriteEntry {
+                    label: format.label(&file.path),
+                    path: file.path,
+                    name,
+                    dir,
+                    font_color: file.font_color,
+                    back_color: file.back_color,
+                    from_config: true,
+                });
+            }
+        }
         for path in &self.file_list.favourite {
             if !seen.insert(self.key_of(path)) {
                 continue;
             }
             let (name, dir) = format.lines(path);
-            out.push(FavouriteEntry { label: format.label(path), path: path.clone(), name, dir });
+            out.push(FavouriteEntry {
+                label: format.label(path),
+                path: path.clone(),
+                name,
+                dir,
+                font_color: None,
+                back_color: None,
+                from_config: false,
+            });
         }
         out
     }
 
-    /// Whether `path` (under any spelling) is a favourite.
+    /// Whether `path` (under any spelling) is a favourite: listed by `setting.yaml`'s
+    /// `favourite.list` or starred in memory.yaml.
     pub fn file_list_is_favourite(&self, path: &str) -> bool {
         let key = self.key_of(path);
-        self.file_list.favourite.iter().any(|entry| self.key_of(entry) == key)
+        if self.file_list.favourite.iter().any(|entry| self.key_of(entry) == key) {
+            return true;
+        }
+        self.file_list.dir.as_ref().is_some_and(|dir| {
+            file_memory::favourite_files(&self.file_list.formats, dir).iter().any(|file| self.key_of(&file.path) == key)
+        })
     }
 
     /// `path_key(path)`, memoised for the paths the pane formats every frame (the filesystem
@@ -656,6 +701,8 @@ impl SheetApp {
     /// `ui.fileList`: open rows, history rows, the formats in effect and connection state.
     pub fn file_list_json(&self) -> Json {
         let hint = self.file_list_preview();
+        let now = crate::monotonic_ms();
+        let hex = |rgb: Option<[u8; 3]>| rgb.map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"));
         json!({
             "attached": self.file_list.attached(),
             "opened": self.file_open_entries().iter().map(|e| json!({
@@ -667,20 +714,34 @@ impl SheetApp {
             })).collect::<Vec<_>>(),
             "favourite": self.file_favourite_entries().iter().map(|e| json!({
                 "path": e.path, "label": e.label, "name": e.name, "dir": e.dir,
+                "fontColor": hex(e.font_color), "backColor": hex(e.back_color), "fromConfig": e.from_config,
             })).collect::<Vec<_>>(),
             "settings": {
                 "opened": row_format_json(&self.file_list.formats.opened),
                 "history": row_format_json(&self.file_list.formats.history),
                 "warningMdi": self.file_list.formats.warning_mdi,
                 "favourite": row_format_json(&self.file_list.formats.favourite),
+                "favouriteList": self.file_list.formats.favourite_list.iter().map(|f| json!({
+                    "file": f.file, "fontColor": f.font_color, "backColor": f.back_color,
+                })).collect::<Vec<_>>(),
+                "paths": self.file_list.formats.paths.iter().map(|(k, v)| (k.clone(), Json::from(v.clone()))).collect::<serde_json::Map<String, Json>>(),
+                "reloadHint": {
+                    "on": self.file_list.formats.reload_hint.on_ms,
+                    "off": self.file_list.formats.reload_hint.off_ms,
+                    "count": self.file_list.formats.reload_hint.count,
+                },
                 "filespace": {
                     "dock": self.file_list.formats.filespace.dock.id(),
                     "hidetime": self.file_list.formats.filespace.hide_after_ms as f64 / 1000.0,
                     "width": self.file_list.width,
+                    "margin": [self.file_list.formats.filespace.margin.top, self.file_list.formats.filespace.margin.right,
+                               self.file_list.formats.filespace.margin.bottom, self.file_list.formats.filespace.margin.left],
                 },
             },
             "error": self.file_list.error,
             "collapsed": self.file_list.collapsed,
+            "historyPanel": { "open": self.history_panel.open },
+            "reloadHint": self.reload_watch.hint_json(now),
             // The status bar preview for the active workbook (hover only changes the live bar).
             "hint": hint.as_ref().map(|(name, dir, _)| json!({"name": name, "dir": dir})),
             "hintPath": hint.as_ref().and_then(|(_, _, path)| path.clone()),
@@ -702,8 +763,14 @@ fn row_format_json(format: &file_memory::RowFormat) -> Json {
 /// when the row has no directory.
 fn preview_of_entry(name: &str, dir: Option<&str>, path: Option<&str>) -> Preview {
     let name = name.trim().to_string();
-    let dir = dir.map(str::trim).filter(|dir| !dir.is_empty()).map(str::to_string);
+    // The `dir` template's leading spaces are the configured indentation: keep them.
+    let dir = dir.map(str::trim_end).filter(|dir| !dir.is_empty()).map(str::to_string);
     (name, dir, path.map(str::to_string))
+}
+
+/// A `#rrggbb` colour from `setting.yaml`'s favourite list as a painted colour.
+fn configured_colour(rgb: Option<[u8; 3]>) -> Option<Color32> {
+    rgb.map(|[r, g, b]| Color32::from_rgb(r, g, b))
 }
 
 /// Stable grouping: groups appear in the order of their first entry, and the entries of a group
@@ -738,6 +805,8 @@ enum Action {
     Forget { path: String },
     /// The star button of an item: star a file (append it to the favourites) or unstar it.
     ToggleFavourite { path: String },
+    /// The tall history button beside the open files: open or close the operation history panel.
+    ToggleHistory,
 }
 
 /// What one row's pointer interaction reported.
@@ -751,6 +820,24 @@ struct RowClicks {
     rect: Rect,
 }
 
+/// Reads `setting.yaml` and `memory.yaml` again a few times a second while the file list is
+/// attached, so an edited template, margin, favourite list, reload hint, display flag,
+/// dock/hidetime, history or remembered width takes effect without a restart — also while the
+/// pane is folded or the File tab is showing. The app wakes itself for the next look.
+pub(crate) fn poll_config(app: &mut SheetApp, ui: &egui::Ui) {
+    const CONFIG_POLL_MS: f64 = 400.0;
+    let poll_now = crate::monotonic_ms();
+    let elapsed = poll_now - app.file_list.config_checked_at;
+    if elapsed >= CONFIG_POLL_MS {
+        app.file_list.config_checked_at = poll_now;
+        app.poll_file_config(ui);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(CONFIG_POLL_MS as u64));
+    } else {
+        let left = (CONFIG_POLL_MS - elapsed).ceil().max(1.0) as u64;
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(left));
+    }
+}
+
 /// Draws the left pane. Does nothing when file memory is not attached (tests, embedding, web).
 pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     if !app.file_list.attached() {
@@ -761,17 +848,6 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
         app.file_list.pane_rect = None;
         app.file_list.pointer_inside_at = None;
         return;
-    }
-    // Look at setting.yaml / memory.yaml a few times a second: an edited template, display flag,
-    // dock/hidetime, history, favourite list or remembered width takes effect without a restart.
-    // The draw wakes itself for the next look.
-    const CONFIG_POLL_MS: f64 = 400.0;
-    let poll_now = crate::monotonic_ms();
-    if poll_now - app.file_list.config_checked_at >= CONFIG_POLL_MS {
-        app.file_list.config_checked_at = poll_now;
-        app.poll_file_config(ui);
-        // Wake the app for the next look (and only then: no timer when nothing is pending).
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(CONFIG_POLL_MS as u64));
     }
     // `local.display.filespace.hidetime`: collapse the pane after that long without the pointer
     // in it (0 keeps it open), and open a folded pane again as the pointer moves into the file
@@ -840,7 +916,8 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     let mut hovered: Option<Preview> = None;
     let mut collapse = false;
     let mut rows: Vec<(Rect, Preview)> = Vec::new();
-    let favourite_keys: HashSet<String> = app.file_list.favourite.iter().map(|p| app.key_of(p)).collect();
+    let favourite_keys: HashSet<String> = app.file_favourite_entries().iter().map(|e| app.key_of(&e.path)).collect();
+    let margin = app.file_list.formats.filespace.margin;
 
     let dock_right = app.file_list.formats.filespace.dock == Dock::Right;
     let panel = if dock_right { egui::Panel::right(("gridcraft_file_list", true)) } else { egui::Panel::left(("gridcraft_file_list", false)) };
@@ -865,6 +942,11 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                     ui.add_space(4.0);
                 }
                 section_heading(ui, lang.tr("Open files"));
+                // The open rows leave a narrow column on their right for the tall history button.
+                let left = ui.cursor().min.x;
+                let full_w = ui.available_width();
+                let row_w = (full_w - TOGGLE_W - TOGGLE_GAP).max(100.0);
+                let section_top = ui.cursor().min.y;
                 if open_entries.is_empty() {
                     empty_note(ui, lang.tr("No open files"));
                 }
@@ -896,6 +978,10 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                         Some(&close_tip),
                         fav_tip.as_deref(),
                         favourited,
+                        row_w,
+                        margin,
+                        None,
+                        None,
                     );
                     rows.push((clicks.rect, preview.clone()));
                     if clicks.hovered {
@@ -914,6 +1000,13 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                     } else if clicks.label {
                         actions.push(Action::ActivateOpen { doc: e.doc });
                     }
+                }
+                let section_bottom = ui.cursor().min.y.max(section_top + ROW_H);
+                let toggle_rect = Rect::from_min_max(pos2(left + row_w + TOGGLE_GAP, section_top), pos2(left + full_w, section_bottom));
+                let history_open = app.history_panel.open;
+                let history_tip = lang.tr(if history_open { "Hide operation history" } else { "Show operation history" });
+                if crate::history_panel::toggle_button(ui, toggle_rect, history_open, lang.tr("Operation history"), history_tip) {
+                    actions.push(Action::ToggleHistory);
                 }
 
                 section_divider(ui, t.ribbon_border);
@@ -945,6 +1038,10 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                         Some(&close_tip),
                         Some(&fav_tip),
                         favourited,
+                        ui.available_width(),
+                        margin,
+                        None,
+                        None,
                     );
                     rows.push((clicks.rect, preview.clone()));
                     if clicks.hovered {
@@ -971,10 +1068,28 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 for e in &favourite_entries {
                     let key = app.key_of(&e.path);
                     let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
-                    let fav_tip = lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)]);
+                    // Files pinned by setting.yaml's favourite.list carry no unstar button: they
+                    // are removed by editing that list, not by memory.yaml.
+                    let fav_tip = (!e.from_config).then(|| lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)]));
                     let preview = preview_of_entry(&e.name, e.dir.as_deref(), Some(&e.path));
-                    let clicks =
-                        file_row(ui, "favourite", &key, &e.name, e.dir.as_deref(), &e.path, &e.label, false, &new_tip, None, Some(&fav_tip), true);
+                    let clicks = file_row(
+                        ui,
+                        "favourite",
+                        &key,
+                        &e.name,
+                        e.dir.as_deref(),
+                        &e.path,
+                        &e.label,
+                        false,
+                        &new_tip,
+                        None,
+                        fav_tip.as_deref(),
+                        true,
+                        ui.available_width(),
+                        margin,
+                        configured_colour(e.font_color),
+                        configured_colour(e.back_color),
+                    );
                     rows.push((clicks.rect, preview.clone()));
                     if clicks.hovered {
                         hovered = Some(preview);
@@ -1032,6 +1147,11 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             Action::ToggleFavourite { path } => {
                 let command = if app.file_list_is_favourite(&path) { "ui.fileList.unfavourite" } else { "ui.fileList.favourite" };
                 if let Err(e) = app.run(command, json!({"path": path})) {
+                    app.alert(e);
+                }
+            }
+            Action::ToggleHistory => {
+                if let Err(e) = app.run("ui.history.toggle", json!({})) {
                     app.alert(e);
                 }
             }
@@ -1116,9 +1236,19 @@ fn file_row(
     close_tip: Option<&str>,
     fav_tip: Option<&str>,
     favourited: bool,
+    width: f32,
+    margin: file_memory::RowMargin,
+    font_color: Option<Color32>,
+    back_color: Option<Color32>,
 ) -> RowClicks {
     let t = Tokens::get(ui.ctx());
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+    // The configured per-item margin is the gap around the item's painted/hit area: the row
+    // grows by its vertical part and the item is inset by its horizontal part.
+    let (outer, _) = ui.allocate_exact_size(vec2(width, ROW_H + margin.top as f32 + margin.bottom as f32), Sense::hover());
+    let rect = Rect::from_min_max(
+        pos2(outer.left() + margin.left as f32, outer.top() + margin.top as f32),
+        pos2(outer.right() - margin.right as f32, outer.bottom() - margin.bottom as f32),
+    );
     let close_rect = close_tip.map(|_| Rect::from_min_size(pos2(rect.right() - BTN - 2.0, rect.center().y - BTN / 2.0), vec2(BTN, BTN)));
     let new_rect = match close_rect {
         Some(c) => Rect::from_min_size(pos2(c.left() - BTN - BTN_GAP, c.top()), vec2(BTN, BTN)),
@@ -1144,7 +1274,19 @@ fn file_row(
         || fav_resp.as_ref().is_some_and(|r| r.hovered());
 
     let p = ui.painter();
-    if active {
+    let name_color = font_color.unwrap_or(t.text);
+    let dim_color = font_color.unwrap_or(t.text_dim);
+    let hot_color = if back_color.is_some() { font_color.unwrap_or(t.accent) } else { t.accent };
+    if let Some(bg) = back_color {
+        // A favourite row styled by setting.yaml: its configured background and font colour, with
+        // the active marker (left accent bar) or a hover/focus outline on top.
+        p.rect_filled(rect, 4.0, bg);
+        if active {
+            p.rect_filled(Rect::from_min_size(rect.min, vec2(2.0, rect.height())), 0.0, t.accent);
+        } else if hovered {
+            p.rect_stroke(rect.shrink(0.5), 4.0, Stroke::new(1.0, t.accent), StrokeKind::Inside);
+        }
+    } else if active {
         p.rect_filled(rect, 4.0, t.pressed);
         p.rect_filled(Rect::from_min_size(rect.min, vec2(2.0, rect.height())), 0.0, t.accent);
     } else if hovered {
@@ -1174,12 +1316,12 @@ fn file_row(
     let label_left = label_rect.left() + PAD_X;
     let label_w = (label_rect.width() - PAD_X * 2.0).max(0.0);
     let name_font = if active { theme::ui_bold(12.5) } else { theme::ui_font(12.5) };
-    let mut name_job = egui::text::LayoutJob::simple_singleline(name.to_string(), name_font, t.text);
+    let mut name_job = egui::text::LayoutJob::simple_singleline(name.to_string(), name_font, name_color);
     name_job.wrap = egui::text::TextWrapping::truncate_at_width(label_w);
     let name_galley = p.layout_job(name_job);
     let dir_font = theme::ui_font(11.5);
     let dir_galley = dir.map(|dir| {
-        let mut job = egui::text::LayoutJob::simple_singleline(dir.to_string(), dir_font, t.text_dim);
+        let mut job = egui::text::LayoutJob::simple_singleline(dir.to_string(), dir_font, dim_color);
         job.wrap = egui::text::TextWrapping::truncate_at_width((label_w - DIR_INDENT).max(0.0));
         p.layout_job(job)
     });
@@ -1191,9 +1333,9 @@ fn file_row(
     };
     let top = rect.center().y - total / 2.0;
     let clip = p.with_clip_rect(label_rect);
-    clip.galley(pos2(label_left, top), name_galley, t.text);
+    clip.galley(pos2(label_left, top), name_galley, name_color);
     if let Some(d) = dir_galley {
-        clip.galley(pos2(label_left + DIR_INDENT, top + name_h + gap), d, t.text_dim);
+        clip.galley(pos2(label_left + DIR_INDENT, top + name_h + gap), d, dim_color);
     }
 
     // Small icon buttons (no text): the star, the window with a plus, then the optional cross.
@@ -1201,15 +1343,15 @@ fn file_row(
         if resp.hovered() || resp.has_focus() {
             hot
         } else if active {
-            t.text
+            name_color
         } else {
-            t.text_dim
+            dim_color
         }
     };
     if let (Some(fav_rect), Some(fav_resp)) = (fav_rect, fav_resp.as_ref()) {
-        icons::paint_star(p, Rect::from_center_size(fav_rect.center(), vec2(14.0, 14.0)), icon_color(fav_resp, t.accent), favourited);
+        icons::paint_star(p, Rect::from_center_size(fav_rect.center(), vec2(14.0, 14.0)), icon_color(fav_resp, hot_color), favourited);
     }
-    icons::paint(p, Rect::from_center_size(new_rect.center(), vec2(15.0, 15.0)), Icon::NewWindow, icon_color(&new_resp, t.accent));
+    icons::paint(p, Rect::from_center_size(new_rect.center(), vec2(15.0, 15.0)), Icon::NewWindow, icon_color(&new_resp, hot_color));
     if let (Some(close_rect), Some(close_resp)) = (close_rect, close_resp.as_ref()) {
         icons::paint(p, Rect::from_center_size(close_rect.center(), vec2(13.0, 13.0)), Icon::Close, icon_color(close_resp, t.danger));
     }
@@ -1253,6 +1395,6 @@ fn file_row(
         close: close_resp.as_ref().is_some_and(|r| r.clicked()),
         favourite: fav_resp.as_ref().is_some_and(|r| r.clicked()),
         hovered,
-        rect,
+        rect: outer,
     }
 }

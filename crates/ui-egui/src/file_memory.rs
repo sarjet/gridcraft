@@ -3,23 +3,28 @@
 //! `memory.yaml` stores the files opened before, newest first, and `setting.yaml` stores the row
 //! formats: for the files currently open (`local.opened`) and for the history (`local.history`)
 //! each item has a `name` template for its first line and a `dir` template for its second, gray
-//! directory line; `local.display.warning-mdi` turns the open-time warning message box off. Both
-//! are small, user-editable YAML files, so they are read here by hand, leniently and without a
-//! YAML dependency: a missing or malformed field falls back to its default instead of failing the
-//! whole file, and hostile input never panics. The earlier one-line form `opened: "{fne:<10}
-//! [{dir}]"` is still read and split into the two lines.
+//! directory line; `local.display.warning-mdi` turns the open-time warning message box off;
+//! `local.display.filespace` holds the dock side, auto-hide delay and row margin; `local.path`
+//! names folders for the `{path.<name>}` placeholders; `local.favourite.list` lists favourite
+//! files (with optional colours and wildcards) read at startup; and `reload-hint` sets the blink
+//! of the reload notice. Both are small, user-editable YAML files, so they are read here by hand,
+//! leniently and without a YAML dependency: a missing or malformed field falls back to its
+//! default instead of failing the whole file, and hostile input never panics. The earlier
+//! one-line form `opened: "{fne:<10} [{dir}]"` is still read and split into the two lines.
 //!
-//! This module writes nothing to disk. The only filesystem access is [`path_key`] asking the OS
-//! to canonicalise a path that actually exists.
+//! This module writes nothing to disk. Its filesystem reads are [`path_key`] asking the OS to
+//! canonicalise a path that actually exists and [`favourite_files`] resolving favourite patterns
+//! against the disk.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 /// The first-line template used when `setting.yaml` does not provide one: the file name.
 pub const DEFAULT_NAME_FORMAT: &str = "{fne}";
 
-/// The second-line template used when `setting.yaml` does not provide one: the bracketed folder.
-/// The row indents this line itself and trims the template's whitespace, so the two leading spaces
-/// only make the sample read like the row it produces.
+/// The second-line template used when `setting.yaml` does not provide one: the bracketed folder,
+/// indented by two spaces. Leading whitespace in the template is kept (only trailing whitespace is
+/// trimmed), so a custom `dir` template controls its own indentation.
 pub const DEFAULT_DIR_FORMAT: &str = "  [{dir}]";
 
 /// The most entries kept in the history by [`remember`] (the user asked for five).
@@ -53,15 +58,17 @@ impl Default for RowFormat {
 impl RowFormat {
     /// The name line and, when the row has one, the directory line for `path`.
     ///
-    /// Both lines are trimmed: the list indents the directory line itself, so `dir: "  [{dir}]"`
-    /// and `dir: "[{dir}]"` produce the same row. A bare relative file has no folder, so its
-    /// directory line is left out even when the template has brackets around `{dir}`.
+    /// The name line is trimmed. The directory line keeps its leading whitespace (it is part of
+    /// the template, so `dir: "  [{dir}]"` indents the folder by two spaces) and has trailing
+    /// whitespace trimmed; a template that renders only whitespace leaves the line out. A bare
+    /// relative file has no folder, so its directory line is left out even when the template has
+    /// brackets around `{dir}`.
     pub fn lines(&self, path: &str) -> (String, Option<String>) {
         match self {
             RowFormat::Lines { name, dir } => {
                 let name = format_entry(name, path).trim().to_string();
-                let dir = if format_entry("{dir}", path).is_empty() { String::new() } else { format_entry(dir, path).trim().to_string() };
-                let dir = (!dir.is_empty()).then_some(dir);
+                let dir = if format_entry("{dir}", path).is_empty() { String::new() } else { format_entry(dir, path).trim_end().to_string() };
+                let dir = (!dir.trim().is_empty()).then_some(dir);
                 (name, dir)
             }
             RowFormat::OneLine(template) => split_entry(template, path),
@@ -107,7 +114,28 @@ impl Dock {
     }
 }
 
-/// The file list's place and auto-hide behaviour (`local.display.filespace`).
+/// The spacing around each row of the file list (`local.display.filespace.margin`), in logical
+/// pixels, in CSS order: top, right, bottom, left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowMargin {
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub left: u32,
+}
+
+impl RowMargin {
+    /// Whether all four sides are zero (no extra spacing).
+    pub fn is_zero(self) -> bool {
+        self.top == 0 && self.right == 0 && self.bottom == 0 && self.left == 0
+    }
+}
+
+/// The largest margin side accepted from `filespace.margin`, in logical pixels. A bigger value is
+/// clamped here so a typo or hostile number cannot push the list off the window.
+const MAX_MARGIN: u32 = 200;
+
+/// The file list's place, auto-hide and row spacing (`local.display.filespace`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Filespace {
     /// Which side of the sheet the list is docked on.
@@ -115,17 +143,64 @@ pub struct Filespace {
     /// Collapse the list after this many milliseconds without the pointer in it; 0 keeps it
     /// open (`hidetime` in seconds in `setting.yaml`; 0 disables the auto-hide).
     pub hide_after_ms: u64,
+    /// Space around each list item (`margin` in `setting.yaml`), in logical pixels.
+    pub margin: RowMargin,
 }
 
 impl Default for Filespace {
     fn default() -> Self {
-        Self { dock: Dock::Left, hide_after_ms: 0 }
+        Self { dock: Dock::Left, hide_after_ms: 0, margin: RowMargin::default() }
     }
 }
 
 /// The longest auto-hide delay accepted from `hidetime`, in seconds (one hour): a bigger value is
 /// clamped here, so a mistyped or hostile number cannot keep a timer alive forever.
 pub const MAX_HIDE_SECONDS: f64 = 3600.0;
+
+/// The reload notice's blink (`reload-hint: [on_ms, off_ms, count]`): show for `on_ms`, hide for
+/// `off_ms`, repeated `count` times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReloadHint {
+    pub on_ms: u64,
+    pub off_ms: u64,
+    pub count: u32,
+}
+
+impl Default for ReloadHint {
+    fn default() -> Self {
+        Self { on_ms: 100, off_ms: 400, count: 3 }
+    }
+}
+
+/// The accepted range of `on_ms` in `reload-hint`.
+const RELOAD_ON_MS: (u64, u64) = (1, 10_000);
+/// The accepted range of `off_ms` in `reload-hint`.
+const RELOAD_OFF_MS: (u64, u64) = (0, 10_000);
+/// The accepted range of `count` in `reload-hint`.
+const RELOAD_COUNT: (u32, u32) = (0, 50);
+
+/// One entry of `local.favourite.list`, as written in `setting.yaml`: a file pattern (possibly
+/// with `{path.<name>}` and `{pwd}` placeholders and `*`/`?` wildcards) and optional colours.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FavouriteItem {
+    /// The file pattern (`file`), with placeholders and wildcards not expanded yet.
+    pub file: String,
+    /// The text colour (`fontcolor`) as written; parse with [`parse_hex_color`].
+    pub font_color: Option<String>,
+    /// The background colour (`backcolor`) as written; parse with [`parse_hex_color`].
+    pub back_color: Option<String>,
+}
+
+/// One favourite file resolved against the disk by [`favourite_files`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FavouriteFile {
+    /// The file's path, expanded and resolved to an existing file.
+    pub path: String,
+    /// The text colour parsed from `fontcolor`, if it was a valid hex colour.
+    pub font_color: Option<[u8; 3]>,
+    /// The background colour parsed from `backcolor`, if it was a valid hex colour.
+    pub back_color: Option<[u8; 3]>,
+}
 
 /// Row formats and display settings read from `setting.yaml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,14 +209,22 @@ pub struct Formats {
     pub opened: RowFormat,
     /// The history list (`local.history`).
     pub history: RowFormat,
-    /// The pinned favourite rows (`local.favourite`): row templates only. Which files are
-    /// favourites is remembered in `memory.yaml`.
+    /// The pinned favourite rows (`local.favourite`): the row templates. The files they list
+    /// come from `favourite_list` (and, for favourites starred in the app, from `memory.yaml`).
     pub favourite: RowFormat,
     /// `local.display.warning-mdi`: show the open-time warning message box. `false` skips the
     /// message box and leaves the warnings to the non-blocking notice in the info bar.
     pub warning_mdi: bool,
-    /// `local.display.filespace`: the list's dock side and auto-hide delay.
+    /// `local.display.filespace`: the list's dock side, auto-hide delay and row margin.
     pub filespace: Filespace,
+    /// `reload-hint` (top level, `local.reload-hint` or `local.display.reload-hint`): the blink
+    /// of the reload notice.
+    pub reload_hint: ReloadHint,
+    /// `local.path`: named folders for the `{path.<name>}` placeholders, in file order.
+    pub paths: Vec<(String, String)>,
+    /// `local.favourite.list`: favourite file patterns and colours, in file order (at most
+    /// [`MAX_FAVOURITE`] kept).
+    pub favourite_list: Vec<FavouriteItem>,
 }
 
 impl Default for Formats {
@@ -152,6 +235,9 @@ impl Default for Formats {
             favourite: RowFormat::default(),
             warning_mdi: true,
             filespace: Filespace::default(),
+            reload_hint: ReloadHint::default(),
+            paths: Vec::new(),
+            favourite_list: Vec::new(),
         }
     }
 }
@@ -177,6 +263,9 @@ enum Node {
     Value(String),
     /// A mapping: `key:` with indented children, or a `{...}` flow mapping read from a [`Node::Raw`].
     Map(Vec<(String, Node)>),
+    /// A sequence: `key:` with indented `- item` lines, or a `[...]` flow sequence read from a
+    /// [`Node::Raw`].
+    Seq(Vec<Node>),
 }
 
 /// Parse a user-edited `setting.yaml` leniently.
@@ -202,12 +291,22 @@ enum Node {
 /// valid format (`dir: ""` leaves the directory line out). Unknown sections and keys are ignored.
 /// The earlier one-line form (`opened: "{fne:<10} [{dir}]"`) is still accepted and split at
 /// `{dir}`; flow mappings (`local: {opened: {name: ..., dir: ...}}`) are accepted as well.
+///
+/// Also reads the display settings: `local.display.filespace.margin` (1, 2 or 4 numbers),
+/// `reload-hint` at the top level or under `local` / `local.display` (`[on_ms, off_ms, count]`),
+/// `local.path` (named folders for `{path.<name>}`) and `local.favourite.list` (favourite file
+/// patterns with optional `fontcolor`/`backcolor`).
 pub fn parse_settings(text: &str) -> Formats {
     let text = strip_bom(text);
     let lines: Vec<(usize, &str)> = logical_lines(text).collect();
     let mut pos = 0;
     let root = parse_block_map(&lines, &mut pos, lines.first().map_or(0, |line| line.0));
     let mut formats = Formats::default();
+    // The top-level `reload-hint` is the least specific spelling; the ones inside `local` and
+    // `local.display` override it field by field, whatever their order in the file.
+    if let Some(hint) = last_entry(&root, "reload-hint") {
+        apply_reload_hint(hint, &mut formats.reload_hint);
+    }
     if let Some(local) = last_entry(&root, "local").and_then(map_entries) {
         apply_local_map(&local, &mut formats);
     }
@@ -215,7 +314,8 @@ pub fn parse_settings(text: &str) -> Formats {
 }
 
 /// Reads the mapping whose keys sit at `indent`, starting at `*pos`. Keys with nothing after the
-/// colon take the following, more indented lines as their mapping; a stray deeper line is skipped.
+/// colon take the following, more indented lines as their mapping (or as their sequence, when the
+/// first one is a `- item` line); a stray deeper line is skipped.
 fn parse_block_map(lines: &[(usize, &str)], pos: &mut usize, indent: usize) -> Vec<(String, Node)> {
     let mut out: Vec<(String, Node)> = Vec::new();
     while *pos < lines.len() {
@@ -238,12 +338,74 @@ fn parse_block_map(lines: &[(usize, &str)], pos: &mut usize, indent: usize) -> V
         if raw.is_empty() || raw.starts_with('#') {
             if *pos < lines.len() && lines[*pos].0 > indent {
                 let child_indent = lines[*pos].0;
-                out.push((key, Node::Map(parse_block_map(lines, pos, child_indent))));
+                if is_sequence_item(lines[*pos].1) {
+                    out.push((key, Node::Seq(parse_block_sequence(lines, pos, child_indent))));
+                } else {
+                    out.push((key, Node::Map(parse_block_map(lines, pos, child_indent))));
+                }
             } else {
                 out.push((key, Node::Raw(String::new())));
             }
         } else {
             out.push((key, Node::Raw(raw.to_string())));
+        }
+    }
+    out
+}
+
+/// The text after a `-` sequence indicator, when `content` starts one (`-` alone or `- `).
+fn sequence_item_rest(content: &str) -> Option<&str> {
+    let rest = content.strip_prefix('-')?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(rest)
+}
+
+/// Reads a block sequence whose `- item` lines sit at `indent`, starting at `*pos`. An item is a
+/// flow mapping (`- {file: "..."}`), a block mapping (`- file: "..."` with the other keys on the
+/// following, more indented lines) or a scalar (`- 100`).
+fn parse_block_sequence(lines: &[(usize, &str)], pos: &mut usize, indent: usize) -> Vec<Node> {
+    let mut out = Vec::new();
+    while *pos < lines.len() {
+        let (line_indent, content) = lines[*pos];
+        if line_indent < indent {
+            break;
+        }
+        if line_indent > indent {
+            *pos += 1;
+            continue;
+        }
+        let Some(rest) = sequence_item_rest(content) else { break };
+        *pos += 1;
+        let rest = rest.trim_start();
+        if rest.starts_with('{') {
+            let chars: Vec<char> = rest.chars().collect();
+            if let Some((entries, _)) = parse_flow_map(&chars, 0) {
+                out.push(Node::Map(entries));
+            }
+            continue;
+        }
+        if let Some((key, raw)) = split_key_value(rest) {
+            // `- key: value` starts a block mapping; the following, more indented lines add keys.
+            let raw = raw.trim_start();
+            let mut entries: Vec<(String, Node)> = Vec::new();
+            if raw.is_empty() || raw.starts_with('#') {
+                entries.push((key, Node::Raw(String::new())));
+            } else {
+                entries.push((key, Node::Raw(raw.to_string())));
+            }
+            while *pos < lines.len() && lines[*pos].0 > indent {
+                let child_indent = lines[*pos].0;
+                let more = parse_block_map(lines, pos, child_indent);
+                if more.is_empty() {
+                    // parse_block_map already moved past the line it could not read.
+                    continue;
+                }
+                entries.extend(more);
+            }
+            out.push(Node::Map(entries));
+            continue;
+        }
+        if let Some(value) = parse_value(rest) {
+            out.push(Node::Value(value));
         }
     }
     out
@@ -272,13 +434,31 @@ fn scalar_value(node: &Node) -> Option<String> {
     match node {
         Node::Raw(raw) => parse_value(raw),
         Node::Value(value) => Some(value.clone()),
-        Node::Map(_) => None,
+        Node::Map(_) | Node::Seq(_) => None,
     }
 }
 
-/// Parse a `{key: value, ...}` flow mapping into nodes. Nested flow mappings are read as mappings;
-/// a flow sequence is not a setting value (its key is skipped); an unterminated tail ends the map
-/// without losing entries read so far.
+/// The items of a sequence node: a block sequence, or a `[...]` flow sequence in a raw value.
+fn sequence_entries(node: &Node) -> Option<Vec<Node>> {
+    match node {
+        Node::Seq(items) => Some(items.clone()),
+        Node::Raw(raw) if raw.trim_start().starts_with('[') => {
+            let chars: Vec<char> = raw.trim_start().chars().collect();
+            parse_flow_sequence_nodes(&chars, 0).map(|(items, _)| items)
+        }
+        _ => None,
+    }
+}
+
+/// The scalar items of a sequence node, in order; non-scalar items are left out.
+fn sequence_scalars(node: &Node) -> Option<Vec<String>> {
+    let items = sequence_entries(node)?;
+    Some(items.iter().filter_map(scalar_value).collect())
+}
+
+/// Parse a `{key: value, ...}` flow mapping into nodes. Nested flow mappings and sequences are
+/// read as mappings and sequences; an unterminated tail ends the map without losing entries read
+/// so far.
 fn parse_flow_map(chars: &[char], start: usize) -> Option<(Vec<(String, Node)>, usize)> {
     let mut i = start;
     while i < chars.len() && chars[i] != '{' {
@@ -320,11 +500,13 @@ fn parse_flow_map(chars: &[char], start: usize) -> Option<(Vec<(String, Node)>, 
                 }
                 None => break,
             },
-            Some('[') => {
-                // A sequence is not a valid format or flag; skip the entry.
-                i = skip_flow_entry(chars, i);
-                continue;
-            }
+            Some('[') => match parse_flow_sequence_nodes(chars, i) {
+                Some((items, next)) => {
+                    entries.push((key, Node::Seq(items)));
+                    i = next;
+                }
+                None => break,
+            },
             Some('"') | Some('\'') => match parse_quoted(chars, i) {
                 Some((value, next)) => {
                     entries.push((key, Node::Value(value)));
@@ -345,59 +527,238 @@ fn parse_flow_map(chars: &[char], start: usize) -> Option<(Vec<(String, Node)>, 
     Some((entries, i))
 }
 
-/// Apply `local.display` and `local.opened` / `local.history` to `formats`.
+/// Parse a `[item, ...]` flow sequence into nodes. Items may be scalars, flow mappings or nested
+/// flow sequences; an unterminated sequence ends at the end of input without losing the items
+/// read so far.
+fn parse_flow_sequence_nodes(chars: &[char], start: usize) -> Option<(Vec<Node>, usize)> {
+    let mut i = start;
+    while i < chars.len() && chars[i] != '[' {
+        i += 1;
+    }
+    if i == chars.len() {
+        return None;
+    }
+    i += 1;
+    let mut items: Vec<Node> = Vec::new();
+    loop {
+        i = skip_ws(chars, i);
+        match chars.get(i) {
+            None => break,
+            Some(']') => {
+                i += 1;
+                break;
+            }
+            Some(',') => {
+                i += 1;
+                continue;
+            }
+            Some('#') => break,
+            Some('{') => match parse_flow_map(chars, i) {
+                Some((entries, next)) => {
+                    items.push(Node::Map(entries));
+                    i = next;
+                }
+                None => break,
+            },
+            Some('[') => match parse_flow_sequence_nodes(chars, i) {
+                Some((nested, next)) => {
+                    items.push(Node::Seq(nested));
+                    i = next;
+                }
+                None => break,
+            },
+            Some('"') | Some('\'') => match parse_quoted(chars, i) {
+                Some((value, next)) => {
+                    items.push(Node::Value(value));
+                    i = next;
+                }
+                None => break,
+            },
+            Some(_) => {
+                let (value, next) = parse_flow_scalar(chars, i);
+                if let Some(value) = value {
+                    items.push(Node::Value(value));
+                }
+                i = next;
+            }
+        }
+        i = skip_flow_entry(chars, i);
+    }
+    Some((items, i))
+}
+
+/// Apply `local.display`, `local.path`, `local.favourite.list`, `local.reload-hint` and the
+/// `local.opened` / `local.history` / `local.favourite` row formats to `formats`.
 fn apply_local_map(local: &[(String, Node)], formats: &mut Formats) {
     for (key, node) in local {
         match key.as_str() {
-            "display" => {
-                let Some(entries) = map_entries(node) else { continue };
-                for (key, node) in &entries {
-                    if key == "warning-mdi"
-                        && let Some(value) = scalar_value(node)
-                        && let Some(on) = parse_bool(&value)
-                    {
-                        formats.warning_mdi = on;
-                    } else if key == "filespace" {
-                        apply_filespace(node, &mut formats.filespace);
-                    }
-                }
-            }
-            "opened" | "history" | "favourite" => {
+            "opened" | "history" => {
                 let row = match key.as_str() {
                     "opened" => &mut formats.opened,
-                    "history" => &mut formats.history,
-                    _ => &mut formats.favourite,
+                    _ => &mut formats.history,
                 };
                 *row = row_format_from_node(node);
             }
+            "favourite" => {
+                formats.favourite = row_format_from_node(node);
+                if let Some(entries) = map_entries(node)
+                    && let Some(list) = last_entry(&entries, "list")
+                {
+                    formats.favourite_list = parse_favourite_list(list);
+                }
+            }
+            "reload-hint" => apply_reload_hint(node, &mut formats.reload_hint),
+            "path" => apply_paths(node, &mut formats.paths),
             _ => {}
+        }
+    }
+    // `display` is applied after the rest, so `local.display.reload-hint` keeps overriding
+    // `local.reload-hint` even when the display block is written above it.
+    for (key, node) in local {
+        if key != "display" {
+            continue;
+        }
+        let Some(entries) = map_entries(node) else { continue };
+        for (key, node) in &entries {
+            match key.as_str() {
+                "warning-mdi" => {
+                    if let Some(value) = scalar_value(node)
+                        && let Some(on) = parse_bool(&value)
+                    {
+                        formats.warning_mdi = on;
+                    }
+                }
+                "filespace" => apply_filespace(node, &mut formats.filespace),
+                "reload-hint" => apply_reload_hint(node, &mut formats.reload_hint),
+                _ => {}
+            }
         }
     }
 }
 
-/// `local.display.filespace`: `dock: left|right` and `hidetime: <seconds>` (0 = no auto-hide).
-/// Each key falls back to its default on its own when missing or malformed.
+/// `local.display.filespace`: `dock: left|right`, `hidetime: <seconds>` (0 = no auto-hide) and
+/// `margin: [...]`. Each key falls back to its default on its own when missing or malformed.
 fn apply_filespace(node: &Node, filespace: &mut Filespace) {
     let Some(entries) = map_entries(node) else { return };
     for (key, node) in &entries {
-        let Some(value) = scalar_value(node) else { continue };
         match key.as_str() {
             "dock" => {
-                if let Some(dock) = Dock::parse(&value) {
+                if let Some(value) = scalar_value(node)
+                    && let Some(dock) = Dock::parse(&value)
+                {
                     filespace.dock = dock;
                 }
             }
             "hidetime" => {
-                if let Ok(seconds) = value.trim().parse::<f64>()
+                if let Some(value) = scalar_value(node)
+                    && let Ok(seconds) = value.trim().parse::<f64>()
                     && seconds.is_finite()
                 {
                     let seconds = seconds.clamp(0.0, MAX_HIDE_SECONDS);
                     filespace.hide_after_ms = (seconds * 1000.0).round() as u64;
                 }
             }
+            "margin" => apply_margin(node, &mut filespace.margin),
             _ => {}
         }
     }
+}
+
+/// Parse an integer setting value: an optional sign and decimal digits, nothing else.
+fn parse_integer(text: &str) -> Option<i128> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    text.parse::<i128>().ok()
+}
+
+/// `local.display.filespace.margin`: `[top, right, bottom, left]` in logical pixels (CSS order).
+/// One value sets all sides, two set `[vertical, horizontal]`, four set each side; any other
+/// count keeps the default zeros. Each side is clamped to `0..=MAX_MARGIN`, and a negative or
+/// non-numeric entry counts as zero.
+fn apply_margin(node: &Node, margin: &mut RowMargin) {
+    let Some(values) = sequence_scalars(node) else { return };
+    let side = |value: &str| parse_integer(value).map_or(0, |n| n.clamp(0, i128::from(MAX_MARGIN)) as u32);
+    *margin = match values.len() {
+        1 => {
+            let all = side(&values[0]);
+            RowMargin { top: all, right: all, bottom: all, left: all }
+        }
+        2 => {
+            let vertical = side(&values[0]);
+            let horizontal = side(&values[1]);
+            RowMargin { top: vertical, right: horizontal, bottom: vertical, left: horizontal }
+        }
+        4 => RowMargin { top: side(&values[0]), right: side(&values[1]), bottom: side(&values[2]), left: side(&values[3]) },
+        _ => RowMargin::default(),
+    };
+}
+
+/// `reload-hint: [on_ms, off_ms, count]`: each present, numeric field replaces the matching field
+/// of `hint`, clamped to its accepted range. A missing or non-numeric field keeps the value it
+/// had, and a non-sequence value changes nothing.
+fn apply_reload_hint(node: &Node, hint: &mut ReloadHint) {
+    let Some(values) = sequence_scalars(node) else { return };
+    if let Some(on) = values.first().and_then(|value| parse_integer(value)) {
+        hint.on_ms = on.clamp(i128::from(RELOAD_ON_MS.0), i128::from(RELOAD_ON_MS.1)) as u64;
+    }
+    if let Some(off) = values.get(1).and_then(|value| parse_integer(value)) {
+        hint.off_ms = off.clamp(i128::from(RELOAD_OFF_MS.0), i128::from(RELOAD_OFF_MS.1)) as u64;
+    }
+    if let Some(count) = values.get(2).and_then(|value| parse_integer(value)) {
+        hint.count = count.clamp(i128::from(RELOAD_COUNT.0), i128::from(RELOAD_COUNT.1)) as u32;
+    }
+}
+
+/// `local.path`: a mapping of placeholder names to folder values. A repeated key replaces the
+/// earlier value in place, so the last one wins as with other settings.
+fn apply_paths(node: &Node, paths: &mut Vec<(String, String)>) {
+    let Some(entries) = map_entries(node) else { return };
+    for (key, node) in &entries {
+        let Some(value) = scalar_value(node) else { continue };
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(existing) = paths.iter_mut().find(|(name, _)| name == key) {
+            existing.1 = value;
+        } else {
+            paths.push((key.to_string(), value));
+        }
+    }
+}
+
+/// `local.favourite.list`: a sequence of `{file, fontcolor, backcolor}` mappings (a block sequence
+/// of flow mappings or block mappings, or a flow sequence). Entries without a non-empty `file`
+/// are skipped, and at most [`MAX_FAVOURITE`] entries are kept.
+fn parse_favourite_list(node: &Node) -> Vec<FavouriteItem> {
+    let Some(items) = sequence_entries(node) else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in &items {
+        if out.len() >= MAX_FAVOURITE {
+            break;
+        }
+        let Some(entries) = map_entries(item) else { continue };
+        let mut file: Option<String> = None;
+        let mut font_color: Option<String> = None;
+        let mut back_color: Option<String> = None;
+        for (key, node) in &entries {
+            let Some(value) = scalar_value(node) else { continue };
+            match key.as_str() {
+                "file" => file = Some(value),
+                "fontcolor" | "font-color" | "fontColor" | "font_color" => font_color = Some(value),
+                "backcolor" | "back-color" | "backColor" | "back_color" => back_color = Some(value),
+                _ => {}
+            }
+        }
+        let Some(file) = file else { continue };
+        if file.trim().is_empty() {
+            continue;
+        }
+        out.push(FavouriteItem { file, font_color, back_color });
+    }
+    out
 }
 
 /// One of `local.opened` / `local.history`: a `name`/`dir` mapping, or the earlier one-line scalar.
@@ -411,6 +772,8 @@ fn row_format_from_node(node: &Node) -> RowFormat {
         },
         // A scalar decoded from a flow mapping: a string value is an earlier one-line template.
         Node::Value(template) => RowFormat::OneLine(template.clone()),
+        // A sequence is not a row format; keep the defaults.
+        Node::Seq(_) => RowFormat::default(),
     }
 }
 
@@ -440,9 +803,10 @@ fn parse_bool(value: &str) -> Option<bool> {
 
 /// The default `setting.yaml` written when the file does not exist.
 ///
-/// It starts with `local:`, a `display` flag and the two `name`/`dir` row formats with the user's
-/// sample comments, then an English note about the placeholders, and parses back to
-/// [`Formats::default`].
+/// It starts with `local:`, the display settings (including the row margin) and the `name`/`dir`
+/// row formats with the user's sample comments, shows a commented example of
+/// `local.favourite.list` and `local.path`, sets the default top-level `reload-hint`, and ends
+/// with notes about the placeholders. It parses back to [`Formats::default`].
 pub fn default_settings_yaml() -> String {
     const SAMPLE_COMMENT: &str = r#"# diag.xlsx  [c:\abc], {fn}表示文件名,{e}表示拓展名,{fne}表示文件名.ext,{dir}表示文件目录"#;
     let mut yaml = String::from("local:\n");
@@ -450,6 +814,7 @@ pub fn default_settings_yaml() -> String {
     yaml.push_str("    filespace:\n");
     yaml.push_str("      dock: left # 已打开的文件这个工作区放左边或右边（left | right）\n");
     yaml.push_str("      hidetime: 0 # 秒；大于 0 时，鼠标离开文件区这么久后自动收起，移到文件区自动展开（0 不自动收起）\n");
+    yaml.push_str("      margin: [0, 0, 0, 0] # 每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值\n");
     yaml.push_str("    warning-mdi: true # 设为 false 时不显示打开文件时的警告框（警告仍显示在顶部提示条）\n");
     yaml.push_str("  opened:\n");
     yaml.push_str("    name: \"");
@@ -475,14 +840,26 @@ pub fn default_settings_yaml() -> String {
     yaml.push_str("    dir:  \"");
     yaml.push_str(DEFAULT_DIR_FORMAT);
     yaml.push_str("\"\n");
+    yaml.push_str("# local.favourite.list adds favourite files read at startup: 'file' is a path or pattern\n");
+    yaml.push_str("# (with * / ? wildcards in the file name), 'fontcolor' and 'backcolor' are #rrggbb colours.\n");
+    yaml.push_str("#   list:\n");
+    yaml.push_str("#     - { file: \"{path.drive1}\\\\e*.xlsx\", fontcolor: \"#000000\", backcolor: \"#009933\" }\n");
+    yaml.push_str("#     - { file: \"{pwd}/e3.xlsx\", backcolor: \"#009933\" }\n");
+    yaml.push_str("# local.path names the folders used by {path.<name>} in favourite list entries:\n");
+    yaml.push_str("#   path:\n");
+    yaml.push_str("#     drive1: d:\\\\drive1\n");
+    yaml.push_str("#     drive2: d:\\\\drive2\n");
     yaml.push_str("\n# local.display.warning-mdi: false hides the warning message box shown when a file opens\n");
     yaml.push_str("# (its warnings stay in the notice bar above the sheet).\n");
     yaml.push_str("# local.opened formats the open-file list; local.history formats the history list. Each\n");
     yaml.push_str("# item has two lines: 'name' is the file name line and 'dir' the gray directory line\n");
-    yaml.push_str("# (\"\" leaves it out).\n");
+    yaml.push_str("# (\"\" leaves it out). Leading spaces in 'dir' are kept, so the gray line can be indented.\n");
     yaml.push_str("# Placeholders: {fn} = file name, {e} = extension without the dot, {fne} = file name with\n");
     yaml.push_str("# extension, {dir} = containing folder. Padding uses Python-style specs, e.g. {fne:<10}.\n");
     yaml.push_str("# The earlier one-line form 'opened: \"{fne:<10} [{dir}]\"' is still accepted and split at {dir}.\n");
+    yaml.push_str("\n# reload-hint: how the reload notice blinks: [on_ms, off_ms, count] (also accepted under\n");
+    yaml.push_str("# local.reload-hint and local.display.reload-hint, which override this top-level value).\n");
+    yaml.push_str("reload-hint: [100, 400, 3]\n");
     yaml
 }
 
@@ -877,6 +1254,179 @@ pub fn forget_favourite(favourite: &mut Vec<String>, path: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Favourite list: colours, placeholder expansion and disk resolution
+// ---------------------------------------------------------------------------
+
+/// Parse a hex colour such as `#009933`, `009933`, `#09f` or `09f` (case-insensitive, surrounding
+/// whitespace ignored) into its RGB channels. Anything else returns `None`.
+pub fn parse_hex_color(text: &str) -> Option<[u8; 3]> {
+    let text = text.trim();
+    let hex = text.strip_prefix('#').unwrap_or(text);
+    let bytes = hex.as_bytes();
+    let digit = |byte: u8| char::from(byte).to_digit(16).map(|value| value as u8);
+    match bytes.len() {
+        3 => Some([digit(bytes[0])? * 17, digit(bytes[1])? * 17, digit(bytes[2])? * 17]),
+        6 => Some([digit(bytes[0])? * 16 + digit(bytes[1])?, digit(bytes[2])? * 16 + digit(bytes[3])?, digit(bytes[4])? * 16 + digit(bytes[5])?]),
+        _ => None,
+    }
+}
+
+/// Expand the placeholders in a favourite path template: `{path.<name>}` becomes the value of
+/// `name` in `paths`, and `{pwd}` becomes `pwd`. A placeholder with no matching value stays in the
+/// output literally so the missing setting is visible; forward slashes are kept as written (the
+/// caller normalises them for matching).
+pub fn expand_pattern(template: &str, paths: &[(String, String)], pwd: &str) -> String {
+    let chars: Vec<char> = template.chars().collect();
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '{'
+            && let Some(close) = (i + 1..chars.len()).find(|&j| chars[j] == '}')
+        {
+            let inner: String = chars[i + 1..close].iter().collect();
+            if inner == "pwd" {
+                out.push_str(pwd);
+                i = close + 1;
+                continue;
+            }
+            if let Some(key) = inner.strip_prefix("path.")
+                && let Some((_, value)) = paths.iter().rev().find(|(name, _)| name == key)
+            {
+                out.push_str(value);
+                i = close + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Resolve `local.favourite.list` against the disk, in file order.
+///
+/// Each item's `file` has its `{path.<name>}` and `{pwd}` placeholders expanded; `/` is turned
+/// into the target's path separator, and a relative path is resolved against `pwd`. An item
+/// without a wildcard is kept when it names an existing file; an item whose final component has
+/// `*` or `?` wildcards (any run of characters / one character, matched case-insensitively) is
+/// expanded against its parent folder, with matches sorted by file name. Wildcards in the folder
+/// part are skipped, as are missing folders and entries without a valid `file`; unreadable
+/// entries are ignored. Duplicates of a path already included (by [`path_key`]) are dropped, and
+/// at most [`MAX_FAVOURITE`] files are returned. Colours are parsed with [`parse_hex_color`]; an
+/// invalid colour is `None`.
+pub fn favourite_files(formats: &Formats, pwd: &Path) -> Vec<FavouriteFile> {
+    let pwd_text = pwd.to_string_lossy().into_owned();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<FavouriteFile> = Vec::new();
+    for item in &formats.favourite_list {
+        if out.len() >= MAX_FAVOURITE {
+            break;
+        }
+        let expanded = expand_pattern(&item.file, &formats.paths, &pwd_text);
+        let pattern = native_separators(&expanded);
+        let font_color = item.font_color.as_deref().and_then(parse_hex_color);
+        let back_color = item.back_color.as_deref().and_then(parse_hex_color);
+        let mut matches: Vec<PathBuf> = Vec::new();
+        if has_wildcard(&pattern) {
+            let pattern_path = Path::new(&pattern);
+            let Some(file_pattern) = pattern_path.file_name().and_then(|name| name.to_str()) else { continue };
+            let folder = pattern_path.parent().unwrap_or_else(|| Path::new(""));
+            if has_wildcard(&folder.to_string_lossy()) {
+                // Only the final component may contain wildcards.
+                continue;
+            }
+            let folder = resolve_against(pwd, folder);
+            let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+            let mut found: Vec<(String, PathBuf)> = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if wildcard_match(file_pattern, name) {
+                    found.push((name.to_string(), path));
+                }
+            }
+            found.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+            matches.extend(found.into_iter().map(|(_, path)| path));
+        } else {
+            let path = resolve_against(pwd, Path::new(&pattern));
+            if path.is_file() {
+                matches.push(path);
+            }
+        }
+        for path in matches {
+            if out.len() >= MAX_FAVOURITE {
+                break;
+            }
+            let text = path.to_string_lossy().into_owned();
+            let key = path_key(&text);
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            out.push(FavouriteFile { path: text, font_color, back_color });
+        }
+    }
+    out
+}
+
+/// The pattern with path separators in the target's form: `/` becomes `\` on Windows and `\`
+/// becomes `/` elsewhere, so a setting written on one platform still matches on another.
+fn native_separators(pattern: &str) -> String {
+    if cfg!(windows) { pattern.replace('/', "\\") } else { pattern.replace('\\', "/") }
+}
+
+/// Whether a pattern contains a `*` or `?` wildcard.
+fn has_wildcard(text: &str) -> bool {
+    text.contains('*') || text.contains('?')
+}
+
+/// Match `name` against a final-component pattern where `*` matches any run of characters
+/// (including none) and `?` matches one character. The comparison is case-insensitive so the
+/// result does not depend on the filesystem's case rules.
+fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
+    let name: Vec<char> = name.to_lowercase().chars().collect();
+    let mut p = 0;
+    let mut n = 0;
+    let mut star: Option<usize> = None;
+    let mut retry = 0;
+    while n < name.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            p += 1;
+            retry = n;
+        } else if let Some(star_index) = star {
+            p = star_index + 1;
+            retry += 1;
+            n = retry;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// `path` as-is when it is absolute, otherwise joined under `pwd` (the exe folder).
+fn resolve_against(pwd: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if path.as_os_str().is_empty() {
+        pwd.to_path_buf()
+    } else {
+        pwd.join(path)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // YAML subset: scalar helpers
 // ---------------------------------------------------------------------------
 
@@ -1098,10 +1648,7 @@ fn parse_value(raw: &str) -> Option<String> {
 }
 
 fn is_sequence_item(content: &str) -> bool {
-    match content.strip_prefix('-') {
-        Some(rest) => rest.is_empty() || rest.starts_with(char::is_whitespace),
-        None => false,
-    }
+    sequence_item_rest(content).is_some()
 }
 
 fn push_sequence_item(memory: &mut Memory, favourite: bool, content: &str) {
@@ -1194,15 +1741,15 @@ fn parse_flow_key(chars: &[char], start: usize) -> Option<(String, usize)> {
     Some((key, i))
 }
 
-/// Parse one flow-mapping value starting at `start`, returning its scalar (or `None` for an empty
-/// or non-scalar value) and where to continue. The value ends at a top-level `,` or `}` or at a
-/// comment.
+/// Parse one flow-mapping or flow-sequence value starting at `start`, returning its scalar (or
+/// `None` for an empty or non-scalar value) and where to continue. The value ends at a top-level
+/// `,`, `}` or `]` or at a comment.
 fn parse_flow_scalar(chars: &[char], start: usize) -> (Option<String>, usize) {
     let i = skip_ws(chars, start);
     let Some(&first) = chars.get(i) else {
         return (None, i);
     };
-    if first == ',' || first == '}' || first == '#' {
+    if first == ',' || first == '}' || first == ']' || first == '#' {
         return (None, i);
     }
     if first == '"' || first == '\'' {
@@ -1218,7 +1765,7 @@ fn parse_flow_scalar(chars: &[char], start: usize) -> (Option<String>, usize) {
     let mut previous_was_space = false;
     while end < chars.len() {
         let ch = chars[end];
-        if ch == ',' || ch == '}' {
+        if ch == ',' || ch == '}' || ch == ']' {
             break;
         }
         if ch == '#' && previous_was_space {
@@ -1254,7 +1801,7 @@ fn skip_flow_entry(chars: &[char], start: usize) -> usize {
                 '[' | '{' => depth += 1,
                 ']' | '}' if depth > 0 => depth -= 1,
                 ',' if depth == 0 => return i + 1,
-                '}' if depth == 0 => return i,
+                '}' | ']' if depth == 0 => return i,
                 _ => {}
             }
         }
@@ -1529,21 +2076,30 @@ mod tests {
     const LEGACY_ROW: &str = "{fne:<10} [{dir}]";
 
     fn formats(opened: RowFormat, history: RowFormat) -> Formats {
-        Formats { opened, history, favourite: RowFormat::default(), warning_mdi: true, filespace: Filespace::default() }
+        Formats {
+            opened,
+            history,
+            favourite: RowFormat::default(),
+            warning_mdi: true,
+            filespace: Filespace::default(),
+            reload_hint: ReloadHint::default(),
+            paths: Vec::new(),
+            favourite_list: Vec::new(),
+        }
     }
 
     #[test]
     fn default_rows_put_the_name_above_the_bracketed_directory() {
         let format = RowFormat::default();
-        assert_eq!(format.lines(r"c:\abc\def\diag.xlsx"), ("diag.xlsx".to_string(), Some(r"[c:\abc\def]".to_string())));
+        assert_eq!(format.lines(r"c:\abc\def\diag.xlsx"), ("diag.xlsx".to_string(), Some(r"  [c:\abc\def]".to_string())));
         // A bare relative file has no folder, so its directory line is left out.
         assert_eq!(format.lines("diag.xlsx"), ("diag.xlsx".to_string(), None));
         assert_eq!(
             format.lines(r"c:\abc\def\a-very-long-file-name.xlsx"),
-            ("a-very-long-file-name.xlsx".to_string(), Some(r"[c:\abc\def]".to_string()))
+            ("a-very-long-file-name.xlsx".to_string(), Some(r"  [c:\abc\def]".to_string()))
         );
-        // The label joins the two visible lines; the row's padding (here the template's two spaces) is not part of it.
-        assert_eq!(format.label(r"c:\abc\def\diag.xlsx"), r"diag.xlsx [c:\abc\def]");
+        // The label joins the two visible lines; the directory template's two leading spaces stay.
+        assert_eq!(format.label(r"c:\abc\def\diag.xlsx"), r"diag.xlsx   [c:\abc\def]");
     }
 
     #[test]
@@ -1551,16 +2107,17 @@ mod tests {
         let custom = RowFormat::Lines { name: "{fn} ({e})".to_string(), dir: "in {dir}".to_string() };
         assert_eq!(custom.lines(r"c:\abc\def\diag.xlsx"), ("diag (xlsx)".to_string(), Some(r"in c:\abc\def".to_string())));
         assert_eq!(custom.label(r"c:\abc\def\diag.xlsx"), r"diag (xlsx) in c:\abc\def");
-        // Leading whitespace in a template is trimmed: the list indents the gray line itself.
+        // The name is trimmed, while the directory line keeps its template's leading whitespace
+        // (and drops its trailing whitespace).
         let padded = RowFormat::Lines { name: "  {fne}  ".to_string(), dir: "    [{dir}]  ".to_string() };
-        assert_eq!(padded.lines(r"c:\abc\def\diag.xlsx"), ("diag.xlsx".to_string(), Some(r"[c:\abc\def]".to_string())));
+        assert_eq!(padded.lines(r"c:\abc\def\diag.xlsx"), ("diag.xlsx".to_string(), Some(r"    [c:\abc\def]".to_string())));
         // An empty directory template leaves the row without a gray line.
         let name_only = RowFormat::Lines { name: "{fne}".to_string(), dir: String::new() };
         assert_eq!(name_only.lines(r"c:\abc\def\diag.xlsx"), ("diag.xlsx".to_string(), None));
         // A directory template around {dir}: no folder means no directory line, not empty brackets.
         assert_eq!(RowFormat::default().lines("diag.xlsx"), ("diag.xlsx".to_string(), None));
         // The same templates work for a POSIX path.
-        assert_eq!(RowFormat::default().lines("/home/user/note.xlsx"), ("note.xlsx".to_string(), Some("[/home/user]".to_string())));
+        assert_eq!(RowFormat::default().lines("/home/user/note.xlsx"), ("note.xlsx".to_string(), Some("  [/home/user]".to_string())));
     }
 
     #[test]
@@ -1773,7 +2330,7 @@ local:
     warning-mdi: false
 "#;
         let parsed = parse_settings(text);
-        assert_eq!(parsed.filespace, Filespace { dock: Dock::Right, hide_after_ms: 5000 });
+        assert_eq!(parsed.filespace, Filespace { dock: Dock::Right, hide_after_ms: 5000, ..Filespace::default() });
         assert!(!parsed.warning_mdi);
         assert_eq!(parsed.opened, RowFormat::default(), "an unknown section beside the filespace keeps the row defaults");
 
@@ -1781,7 +2338,7 @@ local:
         assert_eq!(parse_settings("local:\n  display:\n    filespace:\n      dock: left\n").filespace, Filespace::default());
         assert_eq!(
             parse_settings("local:\n  display:\n    filespace:\n      dock: RIGHT\n      hidetime: 0\n").filespace,
-            Filespace { dock: Dock::Right, hide_after_ms: 0 }
+            Filespace { dock: Dock::Right, hide_after_ms: 0, ..Filespace::default() }
         );
         assert_eq!(parse_settings("local:\n  display:\n    filespace:\n      hidetime: 0.4\n").filespace.hide_after_ms, 400);
         assert_eq!(
@@ -1802,10 +2359,10 @@ local:
         assert_eq!(parse_settings("local:\n  display:\n    filespace:\n      hidetime: NaN\n").filespace.hide_after_ms, 0);
         // Flow mappings, nested in the display block and inline.
         let flow = parse_settings("local: {display: {filespace: {dock: right, hidetime: 2.5}, warning-mdi: false}}");
-        assert_eq!(flow.filespace, Filespace { dock: Dock::Right, hide_after_ms: 2500 });
+        assert_eq!(flow.filespace, Filespace { dock: Dock::Right, hide_after_ms: 2500, ..Filespace::default() });
         assert!(!flow.warning_mdi);
         let block_flow = parse_settings("local:\n  display:\n    filespace: {dock: right, hidetime: 3}\n");
-        assert_eq!(block_flow.filespace, Filespace { dock: Dock::Right, hide_after_ms: 3000 });
+        assert_eq!(block_flow.filespace, Filespace { dock: Dock::Right, hide_after_ms: 3000, ..Filespace::default() });
     }
 
     #[test]
@@ -1818,11 +2375,11 @@ local:
         let parsed = parse_settings(text);
         assert_eq!(parsed.opened, RowFormat::OneLine(LEGACY_ROW.to_string()));
         assert_eq!(parsed.history, RowFormat::OneLine(LEGACY_ROW.to_string()));
-        assert_eq!(
-            parsed.opened.lines(r"c:\abc\def\diag.xlsx"),
-            RowFormat::default().lines(r"c:\abc\def\diag.xlsx"),
-            "the earlier default renders like the two-line default"
-        );
+        // The earlier one-line form still splits into the name and bracketed directory, dropping
+        // the whitespace around the join (the two-line default keeps its template's indentation).
+        let (name, dir) = parsed.opened.lines(r"c:\abc\def\diag.xlsx");
+        assert_eq!(name, "diag.xlsx");
+        assert_eq!(dir.as_deref(), Some(r"[c:\abc\def]"));
         let custom = "local:\n  opened: '> {fne}' # open\n  history: \"<{fn}>\\t{dir}\" # hist\n";
         assert_eq!(parse_settings(custom), formats(RowFormat::OneLine("> {fne}".to_string()), RowFormat::OneLine("<{fn}>\t{dir}".to_string())));
         // Switching one row to the name/dir mapping leaves the other on its one-line format.
@@ -1919,13 +2476,15 @@ other:
                 favourite: RowFormat::default(),
                 warning_mdi: false,
                 filespace: Filespace::default(),
+                ..Formats::default()
             }
         );
         let section_flow = "local:\n  opened: {name: \"{fn}\", dir: \"<{dir}>\"}\n  display: {warning-mdi: false}\n";
         let parsed = parse_settings(section_flow);
         assert_eq!(parsed.opened, RowFormat::Lines { name: "{fn}".to_string(), dir: "<{dir}>".to_string() });
         assert!(!parsed.warning_mdi);
-        // A flow sequence is not a setting value; skipping it keeps the keys that follow.
+        // A flow sequence is not a row format: `opened` keeps its default and the keys that
+        // follow are still read.
         let seq = r#"local: {opened: [a, b], history: "B {dir}", display: {warning-mdi: false}}"#;
         let parsed = parse_settings(seq);
         assert_eq!(parsed.opened, RowFormat::default());
@@ -1958,6 +2517,11 @@ other:
             "local:\n\topened:\n\t\tname: \"{fne}\"\n\t\tdir: \"[{dir}]\"\n",
             "local:\n  opened:\n      name: \"deep\"\n    dir: \"odd\"\n",
             "local:\n  - a\n  - b\n",
+            "reload-hint: [[1], [2]]\n",
+            "reload-hint:\n  - 1\n  - {a: b}\n",
+            "local:\n  display:\n    filespace:\n      margin:\n        - 1\n        - x\n",
+            "local:\n  favourite:\n    list:\n      - [nested]\n      - { file: \"bad\n",
+            "local: {path: [a, b], favourite: {list: {file: x}}}\n",
         ];
         for text in inputs {
             let parsed = parse_settings(text);
@@ -1979,6 +2543,7 @@ other:
     filespace:
       dock: left # 已打开的文件这个工作区放左边或右边（left | right）
       hidetime: 0 # 秒；大于 0 时，鼠标离开文件区这么久后自动收起，移到文件区自动展开（0 不自动收起）
+      margin: [0, 0, 0, 0] # 每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值
     warning-mdi: true # 设为 false 时不显示打开文件时的警告框（警告仍显示在顶部提示条）
   opened:
     name: "{fne}" # diag.xlsx
@@ -1998,10 +2563,20 @@ other:
         assert_eq!(yaml.lines().filter(|line| line.starts_with("    name:")).count(), 3);
         assert_eq!(yaml.lines().filter(|line| line.starts_with("    dir:")).count(), 3);
         assert!(yaml.contains("# Placeholders:"), "{yaml}");
-        // The favourite rows keep their own name/dir templates in setting.yaml; the files
-        // themselves are remembered in memory.yaml, so the settings sample has no list.
+        // The favourite rows keep their own name/dir templates in setting.yaml; the list and the
+        // path map are shown as commented examples, so the defaults read back as empty.
         assert!(yaml.contains("  favourite:\n    name: \"{fne}\"\n    dir:  \"  [{dir}]\"\n"), "{yaml}");
-        assert!(!yaml.contains("list:"), "{yaml}");
+        assert!(yaml.contains("#   list:\n"), "{yaml}");
+        assert!(yaml.contains("# local.path names the folders used by {path.<name>}"), "{yaml}");
+        assert!(yaml.contains("reload-hint: [100, 400, 3]\n"), "{yaml}");
+        assert_eq!(
+            parse_settings(&yaml.replace("reload-hint: [100, 400, 3]", "reload-hint: [50, 250, 2]")).reload_hint,
+            ReloadHint { on_ms: 50, off_ms: 250, count: 2 }
+        );
+        assert_eq!(
+            parse_settings(&yaml.replace("margin: [0, 0, 0, 0]", "margin: [1, 0, 1, 0]")).filespace.margin,
+            RowMargin { top: 1, right: 0, bottom: 1, left: 0 }
+        );
         let fav = parse_settings("local:\n  favourite:\n    name: \"{fn}\"\n    dir: \"<{dir}>\"\n");
         assert_eq!(fav.favourite, RowFormat::Lines { name: "{fn}".to_string(), dir: "<{dir}>".to_string() });
         // The documentation's example with the warning box turned off reads back as written.
@@ -2334,6 +2909,341 @@ other:
         assert_eq!(history.len(), MAX_HISTORY);
         assert_eq!(history[0], format!(r"c:\gridcraft-history-test\note{}.xlsx", MAX_HISTORY + 19));
         assert_eq!(history[MAX_HISTORY - 1], r"c:\gridcraft-history-test\note20.xlsx");
+    }
+
+    /// A fresh, uniquely named directory under the system temp folder; callers remove it.
+    fn temp_root(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!("gridcraft-file-memory-{}-{tag}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, b"x").unwrap();
+    }
+
+    #[test]
+    fn hex_colours_accept_short_and_long_forms_and_reject_junk() {
+        assert_eq!(parse_hex_color("#009933"), Some([0x00, 0x99, 0x33]));
+        assert_eq!(parse_hex_color("009933"), Some([0x00, 0x99, 0x33]));
+        assert_eq!(parse_hex_color("#09f"), Some([0x00, 0x99, 0xFF]));
+        assert_eq!(parse_hex_color("  #AbCdEf "), Some([0xAB, 0xCD, 0xEF]));
+        assert_eq!(parse_hex_color("000"), Some([0, 0, 0]));
+        for bad in ["", "#", "#12", "#1234", "#12345", "#1234567", "red", "#ggg", "##fff", "🦀"] {
+            assert_eq!(parse_hex_color(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn filespace_margin_accepts_one_two_or_four_values_and_clamps() {
+        let margin = |yaml: &str| parse_settings(yaml).filespace.margin;
+        assert_eq!(margin("local:\n  display:\n    filespace:\n      margin: [1, 2, 3, 4]\n"), RowMargin { top: 1, right: 2, bottom: 3, left: 4 });
+        // One value sets all sides; two set [vertical, horizontal].
+        assert_eq!(margin("local:\n  display:\n    filespace:\n      margin: [5]\n"), RowMargin { top: 5, right: 5, bottom: 5, left: 5 });
+        assert_eq!(margin("local:\n  display:\n    filespace:\n      margin: [3, 7]\n"), RowMargin { top: 3, right: 7, bottom: 3, left: 7 });
+        let user = margin("local:\n  display:\n    filespace:\n      margin: [1, 0, 1, 0] # spacing around each list item\n");
+        assert_eq!(user, RowMargin { top: 1, right: 0, bottom: 1, left: 0 });
+        assert!(!user.is_zero());
+        assert!(RowMargin::default().is_zero());
+        assert!(margin("local:\n  display:\n    filespace:\n      dock: right\n").is_zero(), "a missing margin is zero");
+
+        // Values are clamped to 0..=200; a negative or non-numeric side counts as zero.
+        assert_eq!(
+            margin("local:\n  display:\n    filespace:\n      margin: [999, -4, 200, soon]\n"),
+            RowMargin { top: 200, right: 0, bottom: 200, left: 0 }
+        );
+        // A malformed count keeps the default zeros.
+        assert!(margin("local:\n  display:\n    filespace:\n      margin: [1, 2, 3]\n").is_zero());
+        assert!(margin("local:\n  display:\n    filespace:\n      margin: []\n").is_zero());
+        assert!(margin("local:\n  display:\n    filespace:\n      margin: wide\n").is_zero());
+
+        // Block sequence items work too.
+        let block = "local:\n  display:\n    filespace:\n      margin:\n        - 1\n        - 0\n        - 1\n        - 0\n";
+        assert_eq!(margin(block), RowMargin { top: 1, right: 0, bottom: 1, left: 0 });
+        // Flow mappings, nested and inline.
+        assert_eq!(margin("local: {display: {filespace: {margin: [1, 0, 1, 0]}}}"), RowMargin { top: 1, right: 0, bottom: 1, left: 0 });
+        let block_flow = margin("local:\n  display:\n    filespace: {dock: right, margin: [2, 4]}\n");
+        assert_eq!(block_flow, RowMargin { top: 2, right: 4, bottom: 2, left: 4 });
+    }
+
+    #[test]
+    fn reload_hint_parses_top_level_local_and_display_spellings() {
+        let hint = |yaml: &str| parse_settings(yaml).reload_hint;
+        assert_eq!(ReloadHint::default(), ReloadHint { on_ms: 100, off_ms: 400, count: 3 });
+        assert_eq!(hint(""), ReloadHint::default());
+        assert_eq!(hint("reload-hint: [250, 600, 5]\n"), ReloadHint { on_ms: 250, off_ms: 600, count: 5 });
+        // Block sequence form.
+        assert_eq!(hint("reload-hint:\n  - 250\n  - 600\n  - 5\n"), ReloadHint { on_ms: 250, off_ms: 600, count: 5 });
+        // Inside local and local.display, which override the top-level value. A partial list only
+        // replaces the fields it names.
+        assert_eq!(
+            hint("reload-hint: [250, 600, 5]\nlocal:\n  reload-hint: [40]\n  display:\n    reload-hint: [50, 80]\n"),
+            ReloadHint { on_ms: 50, off_ms: 80, count: 5 }
+        );
+        assert_eq!(
+            hint("local:\n  display:\n    reload-hint: [50, 80, 2]\n  reload-hint: [40, 60, 9]\n"),
+            ReloadHint { on_ms: 50, off_ms: 80, count: 2 },
+            "local.display overrides local even when local comes later in the file"
+        );
+        // Flow mappings.
+        assert_eq!(hint("local: {reload-hint: [10, 20, 2]}"), ReloadHint { on_ms: 10, off_ms: 20, count: 2 });
+        assert_eq!(hint("local: {display: {reload-hint: [10, 20, 2]}}"), ReloadHint { on_ms: 10, off_ms: 20, count: 2 });
+        // Clamping.
+        assert_eq!(hint("reload-hint: [0, 99999, 999]\n"), ReloadHint { on_ms: 1, off_ms: 10_000, count: 50 });
+        assert_eq!(hint("reload-hint: [-5, -1, -2]\n"), ReloadHint { on_ms: 1, off_ms: 0, count: 0 });
+        // Malformed fields keep their default (or earlier) value; a non-sequence changes nothing.
+        assert_eq!(hint("reload-hint: [soon, 500, 4]\n"), ReloadHint { on_ms: 100, off_ms: 500, count: 4 });
+        assert_eq!(hint("reload-hint: [200]\n"), ReloadHint { on_ms: 200, off_ms: 400, count: 3 });
+        assert_eq!(hint("reload-hint: nope\n"), ReloadHint::default());
+        assert_eq!(hint("reload-hint: [200, 300, 2]\nlocal: {reload-hint: nope}\n"), ReloadHint { on_ms: 200, off_ms: 300, count: 2 });
+    }
+
+    #[test]
+    fn paths_are_read_and_expand_in_favourite_patterns() {
+        let text = "local:\n  path:\n    drive1: \"d:\\\\drive1\"\n    drive2: d:\\drive2\n    drive3: /tmp/three\n";
+        let parsed = parse_settings(text);
+        assert_eq!(
+            parsed.paths,
+            vec![
+                ("drive1".to_string(), r"d:\drive1".to_string()),
+                ("drive2".to_string(), r"d:\drive2".to_string()),
+                ("drive3".to_string(), "/tmp/three".to_string()),
+            ]
+        );
+        // Flow mapping form.
+        let flow = parse_settings(r#"local: {path: {drive1: "d:\\drive1", drive3: "/tmp/x"}}"#);
+        assert_eq!(flow.paths, vec![("drive1".to_string(), r"d:\drive1".to_string()), ("drive3".to_string(), "/tmp/x".to_string())]);
+        // A repeated key takes the last value, in place.
+        let dup = parse_settings("local:\n  path:\n    a: one\n    b: keep\n    a: two\n");
+        assert_eq!(dup.paths, vec![("a".to_string(), "two".to_string()), ("b".to_string(), "keep".to_string())]);
+
+        let paths = vec![("drive1".to_string(), r"d:\drive1".to_string()), ("drive3".to_string(), "/mnt/three".to_string())];
+        assert_eq!(expand_pattern(r"{path.drive1}\e*.xlsx", &paths, r"c:\app"), r"d:\drive1\e*.xlsx");
+        assert_eq!(expand_pattern("{path.drive3}/e3.xlsx", &paths, r"c:\app"), "/mnt/three/e3.xlsx");
+        assert_eq!(expand_pattern("{pwd}/e.xlsx", &paths, r"c:\app"), r"c:\app/e.xlsx");
+        assert_eq!(expand_pattern("{path.drive1}/{path.drive3}/{pwd}", &paths, "P"), r"d:\drive1//mnt/three/P");
+        // Unknown placeholders stay visible; plain text is unchanged.
+        assert_eq!(expand_pattern("{path.missing}/x.xlsx", &paths, r"c:\app"), "{path.missing}/x.xlsx");
+        assert_eq!(expand_pattern("{pwd}", &paths, ""), "");
+        assert_eq!(expand_pattern("plain.xlsx", &paths, r"c:\app"), "plain.xlsx");
+        assert_eq!(expand_pattern("", &paths, r"c:\app"), "");
+    }
+
+    #[test]
+    fn favourite_list_parses_block_and_flow_forms_and_colours() {
+        // Block sequence of flow maps: the user's shape. Quoted Windows paths keep `\e` and `\d`.
+        let block = r##"local:
+  favourite:
+    list:
+      - { fontcolor: "#000000", backcolor: "#009933", file: "{path.drive1}\\e*.xlsx" }
+      - { backcolor: "#009933", file: "{path.drive2}\\e2.xlsx" }
+      - { backcolor: "#009933", file: "{path.drive3}/e3.xlsx" }
+"##;
+        let parsed = parse_settings(block);
+        assert_eq!(
+            parsed.favourite_list,
+            vec![
+                FavouriteItem {
+                    file: r"{path.drive1}\e*.xlsx".to_string(),
+                    font_color: Some("#000000".to_string()),
+                    back_color: Some("#009933".to_string()),
+                },
+                FavouriteItem { file: r"{path.drive2}\e2.xlsx".to_string(), font_color: None, back_color: Some("#009933".to_string()) },
+                FavouriteItem { file: "{path.drive3}/e3.xlsx".to_string(), font_color: None, back_color: Some("#009933".to_string()) },
+            ]
+        );
+        // Unknown double-quote escapes in a Windows path stay backslash + letter.
+        let windows = "local:\n  favourite:\n    list:\n      - { file: \"d:\\drive1\\data.xlsx\" }\n";
+        assert_eq!(parse_settings(windows).favourite_list[0].file, r"d:\drive1\data.xlsx");
+        // Flow sequence of flow maps.
+        let flow = r##"local: {favourite: {list: [{file: "a.xlsx", fontcolor: "#abc"}, {file: "b.xlsx", backcolor: "#123456"}]}}"##;
+        assert_eq!(
+            parse_settings(flow).favourite_list,
+            vec![
+                FavouriteItem { file: "a.xlsx".to_string(), font_color: Some("#abc".to_string()), back_color: None },
+                FavouriteItem { file: "b.xlsx".to_string(), font_color: None, back_color: Some("#123456".to_string()) },
+            ]
+        );
+        // Block mappings with the other keys on indented lines, plus colour aliases.
+        let maps = r##"local:
+  favourite:
+    list:
+      - file: "one.xlsx"
+        fontcolor: "#111111"
+        backcolor: "#222222"
+      - file: two.xlsx
+        font-color: "#abc"
+        backColor: "#ABCDEF"
+"##;
+        let parsed = parse_settings(maps);
+        assert_eq!(parsed.favourite_list.len(), 2);
+        assert_eq!(parsed.favourite_list[0].file, "one.xlsx");
+        assert_eq!(parsed.favourite_list[0].font_color.as_deref(), Some("#111111"));
+        assert_eq!(parsed.favourite_list[0].back_color.as_deref(), Some("#222222"));
+        assert_eq!(parsed.favourite_list[1].file, "two.xlsx");
+        assert_eq!(parsed.favourite_list[1].font_color.as_deref(), Some("#abc"));
+        assert_eq!(parsed.favourite_list[1].back_color.as_deref(), Some("#ABCDEF"));
+        // Entries without a non-empty `file` are skipped; the row format beside the list is kept.
+        let missing = r##"local:
+  favourite:
+    name: "FAV {fn}"
+    dir: "[{dir}]"
+    list:
+      - { backcolor: "#009933" }
+      - { file: "", fontcolor: "#000000" }
+      - { file: "kept.xlsx" }
+"##;
+        let parsed = parse_settings(missing);
+        assert_eq!(parsed.favourite_list, vec![FavouriteItem { file: "kept.xlsx".to_string(), font_color: None, back_color: None }]);
+        assert_eq!(parsed.favourite, RowFormat::Lines { name: "FAV {fn}".to_string(), dir: "[{dir}]".to_string() });
+        // An empty or malformed list keeps an empty list.
+        assert!(parse_settings("local:\n  favourite:\n    list: []\n").favourite_list.is_empty());
+        assert!(parse_settings("local:\n  favourite:\n    list: nope\n").favourite_list.is_empty());
+        // At most MAX_FAVOURITE entries are kept.
+        let mut many = String::from("local:\n  favourite:\n    list:\n");
+        for i in 0..(MAX_FAVOURITE + 5) {
+            many.push_str(&format!("      - {{ file: \"f{i}.xlsx\" }}\n"));
+        }
+        let parsed = parse_settings(&many);
+        assert_eq!(parsed.favourite_list.len(), MAX_FAVOURITE);
+        assert_eq!(parsed.favourite_list[0].file, "f0.xlsx");
+    }
+
+    #[test]
+    fn favourite_files_resolves_exact_and_glob_patterns_and_dedupes() {
+        let root = temp_root("fav-files");
+        let folder = root.join("books");
+        for name in ["e1.xlsx", "e2.xlsx", "e3.xlsx", "E4.XLSX", "solo.xlsx", "relative.xlsx", "pwdonly.xlsx", "notes.txt"] {
+            touch(&folder.join(name));
+        }
+        std::fs::create_dir_all(folder.join("nested")).unwrap();
+        let folder_text = folder.to_string_lossy().replace('\\', "/");
+        let text = format!(
+            "local:\n  path:\n    books: \"{folder_text}\"\n  favourite:\n    list:\n      - {{ file: \"{{path.books}}/e*.xlsx\", fontcolor: \"#000000\", backcolor: \"#009933\" }}\n      - {{ file: \"{{path.books}}/solo.xlsx\", backcolor: \"#123456\" }}\n      - {{ file: \"books/relative.xlsx\", backcolor: \"#010203\" }}\n      - {{ file: \"{{pwd}}/books/pwdonly.xlsx\" }}\n      - {{ file: \"{{path.books}}/e1.xlsx\" }}\n      - {{ file: \"{{pwd}}/books/solo.xlsx\", fontcolor: \"#ffffff\" }}\n      - {{ file: \"{{path.books}}/z*.xlsx\" }}\n      - {{ file: \"{{path.books}}/missing.xlsx\" }}\n      - {{ file: \"{{path.books}}/*/nested.xlsx\" }}\n"
+        );
+        let formats = parse_settings(&text);
+        let files = favourite_files(&formats, &root);
+        let names: Vec<String> = files.iter().map(|file| Path::new(&file.path).file_name().unwrap().to_string_lossy().into_owned()).collect();
+        // The glob matches case-insensitively, sorted by name; the exact files follow in list
+        // order; duplicate spellings (including via {pwd}) are dropped; missing files and a
+        // wildcard folder are skipped.
+        assert_eq!(names, vec!["e1.xlsx", "e2.xlsx", "e3.xlsx", "E4.XLSX", "solo.xlsx", "relative.xlsx", "pwdonly.xlsx"]);
+        assert!(files.iter().take(4).all(|file| file.font_color == Some([0, 0, 0]) && file.back_color == Some([0x00, 0x99, 0x33])));
+        assert_eq!(files[4].font_color, None);
+        assert_eq!(files[4].back_color, Some([0x12, 0x34, 0x56]));
+        assert_eq!(files[5].back_color, Some([0x01, 0x02, 0x03]));
+        assert_eq!(files[6].font_color, None);
+        assert_eq!(files[6].back_color, None);
+        assert!(files.iter().all(|file| Path::new(&file.path).is_absolute() && Path::new(&file.path).is_file()));
+
+        // `?` matches exactly one character.
+        let question = parse_settings(&format!(
+            "local:\n  path:\n    books: \"{folder_text}\"\n  favourite:\n    list:\n      - {{ file: \"{{path.books}}/e?.xlsx\" }}\n"
+        ));
+        let names: Vec<String> =
+            favourite_files(&question, &root).iter().map(|file| Path::new(&file.path).file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["e1.xlsx", "e2.xlsx", "e3.xlsx", "E4.XLSX"]);
+
+        // The total is capped at MAX_FAVOURITE even when one pattern matches more files.
+        let many_dir = folder.join("many");
+        std::fs::create_dir_all(&many_dir).unwrap();
+        for i in 0..(MAX_FAVOURITE + 5) {
+            touch(&many_dir.join(format!("m{i:03}.xlsx")));
+        }
+        let capped = parse_settings(&format!(
+            "local:\n  path:\n    books: \"{folder_text}\"\n  favourite:\n    list:\n      - {{ file: \"{{path.books}}/many/m*.xlsx\" }}\n"
+        ));
+        let capped = favourite_files(&capped, &root);
+        assert_eq!(capped.len(), MAX_FAVOURITE);
+        assert!(capped.iter().all(|file| Path::new(&file.path).is_file()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_documented_settings_sample_parses_and_resolves_its_favourites() {
+        let root = temp_root("sample");
+        for (dir, names) in [("drive1", &["e1.xlsx", "e2.xlsx"][..]), ("drive2", &["e2.xlsx"][..]), ("drive3", &["e3.xlsx", "e4.xlsx"][..])] {
+            for name in names {
+                touch(&root.join(dir).join(name));
+            }
+        }
+        let root_text = root.to_string_lossy().replace('\\', "/");
+        let text = r##"
+local:
+  display:
+    filespace:
+      dock: right
+      hidetime: 5
+      margin: [1, 0, 1, 0]
+  favourite:
+    name: "{fne}"
+    dir:  "[{dir}]"
+    list:
+      - { fontcolor: "#000000", backcolor: "#009933", file: "{path.drive1}\\e*.xlsx" }
+      - { backcolor: "#009933", file: "{path.drive2}\\e2.xlsx" }
+      - { backcolor: "#009933", file: "{path.drive3}/e3.xlsx" }
+  path:
+    drive1: "@ROOT@/drive1"
+    drive2: "@ROOT@/drive2"
+    drive3: "@ROOT@/drive3"
+reload-hint: [100, 400, 3]
+history:
+  name: "{fne}"
+  dir:  "  [{dir}]"
+"##
+        .replace("@ROOT@", &root_text);
+        let formats = parse_settings(&text);
+        assert_eq!(
+            formats.filespace,
+            Filespace { dock: Dock::Right, hide_after_ms: 5000, margin: RowMargin { top: 1, right: 0, bottom: 1, left: 0 } }
+        );
+        assert_eq!(formats.favourite, RowFormat::Lines { name: "{fne}".to_string(), dir: "[{dir}]".to_string() });
+        assert_eq!(formats.history, RowFormat::Lines { name: "{fne}".to_string(), dir: "  [{dir}]".to_string() });
+        assert_eq!(formats.history.lines("c:/a/diag.xlsx"), ("diag.xlsx".to_string(), Some("  [c:/a]".to_string())));
+        assert_eq!(formats.reload_hint, ReloadHint::default());
+        assert_eq!(formats.paths.len(), 3);
+        assert_eq!(formats.favourite_list.len(), 3);
+
+        let files = favourite_files(&formats, &root);
+        let names: Vec<String> = files.iter().map(|file| Path::new(&file.path).file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["e1.xlsx", "e2.xlsx", "e2.xlsx", "e3.xlsx"]);
+        assert_eq!(files[0].font_color, Some([0, 0, 0]));
+        assert_eq!(files[0].back_color, Some([0x00, 0x99, 0x33]));
+        assert_eq!(files[1].back_color, Some([0x00, 0x99, 0x33]), "the drive1 glob keeps its colours on every match");
+        assert_eq!(files[2].font_color, None);
+        assert_eq!(files[2].back_color, Some([0x00, 0x99, 0x33]));
+        assert_eq!(files[3].back_color, Some([0x00, 0x99, 0x33]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn directory_lines_keep_their_leading_spaces() {
+        let format = RowFormat::default();
+        assert_eq!(format.lines(r"c:\abc\def\diag.xlsx"), ("diag.xlsx".to_string(), Some(r"  [c:\abc\def]".to_string())));
+        assert_eq!(format.label(r"c:\abc\def\diag.xlsx"), r"diag.xlsx   [c:\abc\def]");
+        // No folder: no directory line, even with the default's brackets.
+        assert_eq!(format.lines("diag.xlsx"), ("diag.xlsx".to_string(), None));
+        // Trailing whitespace is trimmed; leading whitespace comes from the template.
+        let custom = RowFormat::Lines { name: "  {fne}  ".to_string(), dir: "    [{dir}]  ".to_string() };
+        assert_eq!(custom.lines("c:/a/diag.xlsx"), ("diag.xlsx".to_string(), Some("    [c:/a]".to_string())));
+        assert_eq!(custom.label("c:/a/diag.xlsx"), "diag.xlsx     [c:/a]");
+        // A whitespace-only directory template leaves the line out.
+        assert_eq!(RowFormat::Lines { name: "{fne}".to_string(), dir: "   ".to_string() }.lines("c:/a/diag.xlsx"), ("diag.xlsx".to_string(), None));
+        assert_eq!(
+            RowFormat::Lines { name: "{fne}".to_string(), dir: "[{dir}]".to_string() }.lines("c:/a/diag.xlsx"),
+            ("diag.xlsx".to_string(), Some("[c:/a]".to_string()))
+        );
+        // The setting's `dir` template keeps its leading spaces after parsing.
+        let parsed = parse_settings("local:\n  history:\n    name: \"{fne}\"\n    dir: \"  [{dir}]\"\n");
+        assert_eq!(parsed.history.lines(r"c:\abc\def\diag.xlsx"), ("diag.xlsx".to_string(), Some(r"  [c:\abc\def]".to_string())));
+        // The earlier one-line form still trims around the split.
+        assert_eq!(split_entry("{fne} [{dir}]", "c:/a/diag.xlsx"), ("diag.xlsx".to_string(), Some("[c:/a]".to_string())));
     }
 
     #[test]

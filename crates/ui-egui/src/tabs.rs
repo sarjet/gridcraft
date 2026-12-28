@@ -514,7 +514,22 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
                     full_path = path.as_ref();
                 }
                 text(ui, egui::RichText::new(app.ui.language.tr(mode)).font(theme::ui_font(12.5)).color(t.text_dim));
-                if let Some(dir) = dir_preview {
+                // A file saved by another program while this workbook was clean: the status bar's
+                // path slot right of Ready shows "Reloaded <file>" on a green background, blinking
+                // `reload-hint: [on, off, count]` times. Between the flashes the ordinary path
+                // preview shows again.
+                let now = crate::monotonic_ms();
+                app.reload_watch.schedule_repaint(ui.ctx(), now);
+                let reload_hint = app.reload_watch.hint_visible(now).map(|file| {
+                    app.ui.language.tr_fill("Reloaded {file}", &[("file", file)])
+                });
+                if let Some(hint) = reload_hint {
+                    let room = (ui.available_width() - reserve).max(0.0);
+                    if room >= 60.0 {
+                        ui.add_space(8.0);
+                        status_reload_hint(ui, &hint, room);
+                    }
+                } else if let Some(dir) = dir_preview {
                     let room = (ui.available_width() - reserve).max(0.0);
                     if room >= 60.0 {
                         ui.add_space(8.0);
@@ -651,6 +666,29 @@ fn status_preview(ui: &mut Ui, text: &str, color: egui::Color32, room: f32) -> O
     } else {
         ui.add_sized([room, 16.0], egui::Label::new(rich).truncate().selectable(false))
     })
+}
+
+/// The green "Reloaded <file>" status hint shown right of Ready while a reload hint is in its
+/// visible phase. It uses the room right of Ready and truncates rather than painting over the
+/// controls on the right of the status bar.
+fn status_reload_hint(ui: &mut Ui, text: &str, room: f32) -> Option<egui::Response> {
+    if room < 60.0 {
+        return None;
+    }
+    let font = theme::ui_font(12.5);
+    let green = egui::Color32::from_rgb(46, 125, 50);
+    let white = egui::Color32::from_rgb(255, 255, 255);
+    let full = ui.painter().layout_no_wrap(text.to_string(), font.clone(), white).size().x;
+    let inner = (full.min(room - 12.0)).max(24.0);
+    let resp = egui::Frame::NONE
+        .fill(green)
+        .corner_radius(3.0)
+        .inner_margin(egui::Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.add_sized([inner, 16.0], egui::Label::new(egui::RichText::new(text).font(font).color(white)).truncate().selectable(false))
+        })
+        .inner;
+    Some(resp)
 }
 
 /// The statistics the status bar shows for a selection of more than one cell, left to right: Average, Count,

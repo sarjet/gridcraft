@@ -256,7 +256,7 @@ fn items_put_the_directory_under_the_name_in_gray_and_group_same_directories() {
     // The same directory text is drawn for alpha and beta (same item each), with different rows.
     let row_alpha = h.get_by_role_and_label(Role::Button, &label(&alpha)).rect();
     let row_beta = h.get_by_role_and_label(Role::Button, &label(&beta)).rect();
-    let dir_text = format!("[{}]", def.display());
+    let dir_text = format!("  [{}]", def.display());
     assert!(h.query_by_label(&dir_text).is_none(), "the row's directory is painted inside its item, not a separate control");
     let (_, alpha_dir) = text_in_row(&h, row_alpha, &dir_text).expect("alpha's directory");
     let (_, beta_dir) = text_in_row(&h, row_beta, &dir_text).expect("beta's directory");
@@ -301,8 +301,8 @@ fn status_bar_shows_the_file_name_left_of_ready_and_the_directory_right() {
     h.run_steps(2);
     h.state_mut().open_path(delta.to_str().unwrap());
     h.run_steps(4);
-    let def_dir = format!("[{}]", def.display());
-    let other_dir = format!("[{}]", other.display());
+    let def_dir = format!("  [{}]", def.display());
+    let other_dir = format!("  [{}]", other.display());
 
     // The active file: name left of Ready, bracketed directory right of it.
     let ready = h.get_by_label("Ready").rect();
@@ -348,7 +348,7 @@ fn a_long_file_name_and_its_directory_use_the_status_bar_across_the_window() {
         "local:\n  display:\n    warning-mdi: false\n  opened:\n    name: \"{fne}\"\n    dir:  \"  [{dir}]\"\n  history:\n    name: \"{fne}\"\n    dir:  \"  [{dir}]\"\n",
     )
     .unwrap();
-    let dir_text = format!("[{}]", deep.display());
+    let dir_text = format!("  [{}]", deep.display());
     let measure = |h: &Harness, text: &str| {
         h.ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), gridcraft_ui_egui::theme::ui_font(12.5), Color32::BLACK).size().x)
     };
@@ -424,7 +424,7 @@ fn open_rows_switch_and_keep_one_row_per_path() {
     assert_eq!(opened.len(), 1, "one file-backed workbook is open");
     assert_eq!(opened[0].label, alpha_label);
     assert_eq!(opened[0].name, "alpha.xlsx");
-    let dir_text = format!("[{}]", dir.display());
+    let dir_text = format!("  [{}]", dir.display());
     assert_eq!(opened[0].dir.as_deref(), Some(dir_text.as_str()));
     h.get_by_role_and_label(Role::Button, &alpha_label);
 
@@ -771,7 +771,7 @@ fn file_list_collapses_to_a_small_button_and_keeps_the_status_preview() {
     assert!(narrow.left() < wide.left() - 100.0, "collapsing gives the sheet the freed width: {narrow:?} vs {wide:?}");
     assert_eq!(h.state().file_list.hint_name(), Some("alpha.xlsx"), "Ready keeps previewing the active file");
     h.get_by_label("alpha.xlsx");
-    h.get_by_label(&format!("[{}]", dir.display()));
+    h.get_by_label(&format!("  [{}]", dir.display()));
 
     h.get_by_role_and_label(Role::Button, "Expand file list").click();
     h.run_steps(4);
@@ -806,11 +806,11 @@ fn file_list_commands_cover_open_close_forget_and_inspect() {
     let opened = h.state_mut().run("ui.fileList.open", serde_json::json!({"path": alpha.to_str().unwrap()})).unwrap();
     assert_eq!(opened["opened"][0]["label"], alpha_label);
     assert_eq!(opened["opened"][0]["name"], "alpha.xlsx");
-    assert_eq!(opened["opened"][0]["dir"], format!("[{}]", dir.display()));
+    assert_eq!(opened["opened"][0]["dir"], format!("  [{}]", dir.display()));
     assert_eq!(h.state().file_open_entries().len(), 1);
     assert_eq!(h.state().session.windows().len(), 1, "\"in\": \"current\" (the default) replaces the current window's workbook");
     assert_eq!(opened["hint"]["name"], "alpha.xlsx");
-    assert_eq!(opened["hint"]["dir"], format!("[{}]", dir.display()));
+    assert_eq!(opened["hint"]["dir"], format!("  [{}]", dir.display()));
     assert_eq!(opened["hintPath"], alpha.to_string_lossy().as_ref());
 
     // "in": "new" opens another window.
@@ -830,7 +830,7 @@ fn file_list_commands_cover_open_close_forget_and_inspect() {
     assert_eq!(closed["history"].as_array().unwrap().len(), 1);
     assert_eq!(closed["history"][0]["label"], alpha_label);
     assert_eq!(closed["history"][0]["name"], "alpha.xlsx");
-    assert_eq!(closed["history"][0]["dir"], format!("[{}]", dir.display()));
+    assert_eq!(closed["history"][0]["dir"], format!("  [{}]", dir.display()));
 
     let forgot = h.state_mut().run("ui.fileList.forget", serde_json::json!({"path": alpha.to_str().unwrap()})).unwrap();
     assert!(forgot["history"].as_array().unwrap().is_empty());
@@ -879,7 +879,8 @@ fn filespace_docks_on_the_right_and_auto_hides_then_opens_at_the_pointer() {
     h.run_steps(4);
     // The file area is on the right of the sheet: its rows sit right of the grid.
     let grid = h.state().grid.rect.expect("the sheet is drawn");
-    let row = h.get_by_role_and_label(Role::Button, &label(&alpha)).rect();
+    // This setting.yaml gives `opened` its own `dir: \"[{dir}]\"` template (no leading spaces).
+    let row = h.get_by_role_and_label(Role::Button, &h.state().file_open_entries()[0].label.clone()).rect();
     assert!(row.left() >= grid.right() - 1.0, "the list is docked on the right: row {row:?}, grid {grid:?}");
     assert!(!h.state().file_list.collapsed());
 
@@ -894,7 +895,8 @@ fn filespace_docks_on_the_right_and_auto_hides_then_opens_at_the_pointer() {
     h.input_mut().events.push(Event::PointerMoved(expand.center()));
     h.run_steps(3);
     assert!(!h.state().file_list.collapsed(), "moving the pointer into the file area opens the pane");
-    h.get_by_role_and_label(Role::Button, &label(&alpha));
+    // The rows use the configured `dir: \"[{dir}]\"` template (no leading spaces), not the default.
+    h.get_by_role_and_label(Role::Button, &h.state().file_open_entries()[0].label.clone());
 
     // While the pointer is in the pane it stays open past hidetime.
     std::thread::sleep(std::time::Duration::from_millis(700));

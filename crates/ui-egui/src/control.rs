@@ -355,6 +355,26 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
                     "{collapsed?: bool} (toggles without it) → the file list; the collapsed strip keeps a small Expand file list button",
                 ),
                 (
+                    "ui.fileList.reloadConfig",
+                    "Reload setting.yaml",
+                    "{} re-reads setting.yaml and memory.yaml now (templates, margin, favourite list and colours, reload-hint, dock/hidetime, history, favourite, width) → the file list",
+                ),
+                (
+                    "ui.history",
+                    "Operation history",
+                    "{} → {open, doc, title, position, total, activeSheet, grouping, steps: [{index, label, state: done|current|redo, ops: [{op, sheet, cell|range, before, after, fromSheet, fromRange, cut, count}]}]}: the active workbook's undo/redo steps, newest last (index 0 is the initial state)",
+                ),
+                (
+                    "ui.history.toggle",
+                    "Show or hide operation history",
+                    "{open?: bool} (toggles without it) → ui.history; the tall history button beside the open files draws the panel next to the file list",
+                ),
+                (
+                    "ui.history.go",
+                    "Go to a history step",
+                    "{step: 0..total} restores the active workbook to the state after that step, undoing or redoing as many steps as needed → ui.history; a dirty cell draft is committed first",
+                ),
+                (
                     "ui.printSettings",
                     "Print Settings",
                     "{printer?: discovered name, copies?: 1..999, duplex?: printerDefault|off|longEdge|shortEdge|null, grayscale?: bool, from?: page (1-based)|null, to?: page|null, refresh?: bool} → {printer,copies,duplex,grayscale,from,to,printers,ready,busy,discovering,status,detail}; from/to are the Print view's page range (null clears a bound); {} inspects without submitting",

@@ -80,6 +80,29 @@ pub struct HistoryEntry {
     pub selection: Selection,
     /// Estimate of storage this snapshot retains beyond the next workbook version.
     pub retained_bytes: usize,
+    /// What the command that made this step was asked to do and answered, so `history.steps` can
+    /// describe the step's changes without diffing (a paste's source, a clear's range).
+    pub hint: Option<HistoryHint>,
+}
+
+/// What an undo step's command was and what it returned, kept beside the step's snapshots.
+#[derive(Clone, Debug, Default)]
+pub struct HistoryHint {
+    /// The command id.
+    pub command: String,
+    /// The command's structural params ([`cmd::hint_params`]: sheet, range, lines, count, target);
+    /// content such as `values` or `text` is left out so undo snapshots stay small.
+    pub params: Json,
+    /// The command's result.
+    pub result: Json,
+    /// The selection before the command ran (`Selection::a1`).
+    pub selection: String,
+    /// For a paste of a cut made in this document: the source sheet's index in the document when
+    /// the paste ran, and the source range (`A1` text).
+    pub cut: Option<(usize, String)>,
+    /// The clipboard when the command began: source sheet name, source range (`A1` text), and
+    /// whether it was a cut in the same document (only then does a paste move the cells).
+    pub clipboard: Option<(String, String, bool)>,
 }
 
 /// An undo group opened with [`Session::group_begin`]. Hand it back to [`Session::group_end`]
@@ -324,8 +347,8 @@ fn history_retained_bytes(older: &Workbook, newer: &Workbook) -> usize {
     bytes
 }
 
-fn push_history(history: &mut Vec<HistoryEntry>, label: String, wb: Arc<Workbook>, next: &Workbook, selection: Selection) {
-    push_history_with_budget(history, label, wb, next, selection, UNDO_BYTES_LIMIT);
+fn push_history(history: &mut Vec<HistoryEntry>, label: String, wb: Arc<Workbook>, next: &Workbook, selection: Selection, hint: Option<HistoryHint>) {
+    push_history_with_budget(history, label, wb, next, selection, UNDO_BYTES_LIMIT, hint);
 }
 
 fn push_history_with_budget(
@@ -335,16 +358,17 @@ fn push_history_with_budget(
     next: &Workbook,
     selection: Selection,
     byte_budget: usize,
+    hint: Option<HistoryHint>,
 ) {
-    push_entry(history, label, wb, next, selection);
+    push_entry(history, label, wb, next, selection, hint);
     trim_to_budget(history, byte_budget);
 }
 
 /// Adds a step without applying the limits: inside a command they wait for the outermost
 /// command to collapse its steps (see [`Session::trim_history`]).
-fn push_entry(history: &mut Vec<HistoryEntry>, label: String, wb: Arc<Workbook>, next: &Workbook, selection: Selection) {
+fn push_entry(history: &mut Vec<HistoryEntry>, label: String, wb: Arc<Workbook>, next: &Workbook, selection: Selection, hint: Option<HistoryHint>) {
     let retained_bytes = history_retained_bytes(&wb, next);
-    history.push(HistoryEntry { label, wb, selection, retained_bytes });
+    history.push(HistoryEntry { label, wb, selection, retained_bytes, hint });
 }
 
 /// Drops the oldest steps past [`UNDO_LIMIT`] or `byte_budget`, always keeping the latest one
@@ -1059,6 +1083,33 @@ impl Session {
         if spec.journal {
             self.journal_nesting = self.journal_nesting.saturating_add(1);
         }
+        // What `history.steps` needs about the selection and clipboard when the command began:
+        // the command itself (a cut, a moved range) may replace or clear the clipboard.
+        let hint_start = if !spec.undoable {
+            None
+        } else {
+            before.as_ref().map(|(uid, wb, sel)| {
+                let (cut, clipboard) = match self.clipboard.as_ref() {
+                    Some(c) if c.doc_uid == *uid => {
+                        // The source sheet is found by identity: tabs may have moved or been renamed
+                        // since the copy.
+                        let live = c.live_sheet(wb);
+                        let name = live
+                            .and_then(|i| wb.sheet(i))
+                            .map(|sh| sh.name.clone())
+                            .or_else(|| c.wb.sheet(c.sheet).map(|sh| sh.name.clone()))
+                            .unwrap_or_default();
+                        let cut = if c.cut { live.map(|i| (i, c.range.a1())) } else { None };
+                        (cut, Some((name, c.range.a1(), c.cut)))
+                    }
+                    // A clipboard from another document can be pasted from but not moved: only a cut
+                    // in the same document empties its source.
+                    Some(c) => (None, c.wb.sheet(c.sheet).map(|sh| (sh.name.clone(), c.range.a1(), false))),
+                    None => (None, None),
+                };
+                (sel.a1(), cut, clipboard)
+            })
+        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, &params)));
         self.depth = self.depth.saturating_sub(1);
         if spec.journal {
@@ -1111,7 +1162,7 @@ impl Session {
                         && let Some((_, label, wb, selection)) = groups_before.into_iter().min_by_key(|g| g.0)
                         && !Arc::ptr_eq(&wb, &d.wb)
                     {
-                        push_entry(&mut d.undo, label, wb, &d.wb, selection);
+                        push_entry(&mut d.undo, label, wb, &d.wb, selection, None);
                         d.redo.clear();
                     }
                     // The application option survives rollback even when content changed first.
@@ -1134,6 +1185,16 @@ impl Session {
                 return Err(EngineError::Internal(id.to_string(), msg));
             }
         };
+        // The step's hint: the command, its journaled params, its result, and the selection and
+        // clipboard it started from. Group and rollback steps carry none.
+        let hint = hint_start.map(|(selection, cut, clipboard)| HistoryHint {
+            command: id.to_string(),
+            params: cmd::hint_params(&params),
+            result: result.as_ref().ok().cloned().unwrap_or(Json::Null),
+            selection,
+            cut,
+            clipboard,
+        });
         self.record_and_journal(id, &params, &result, (journals, records_script), (place, requests_before), before.as_ref());
         // Recently Used follows every journaled command that succeeded, at any depth: the steps a
         // script or another command runs enter formulas as well.
@@ -1172,7 +1233,7 @@ impl Session {
                     && (d.undo.len() > step.len || !Arc::ptr_eq(&step.after, &d.wb))
                 {
                     d.undo.truncate(step.len);
-                    push_entry(&mut d.undo, label, step.after.clone(), &d.wb, step.selection.clone());
+                    push_entry(&mut d.undo, label, step.after.clone(), &d.wb, step.selection.clone(), hint);
                     d.redo.clear();
                 }
             } else {
@@ -1196,7 +1257,7 @@ impl Session {
                 if let Some((_, len)) = start {
                     d.undo.truncate(len);
                 }
-                push_entry(&mut d.undo, label, wb, &d.wb, sel);
+                push_entry(&mut d.undo, label, wb, &d.wb, sel, hint);
                 d.redo.clear();
             }
             // Inside a group the redo history waits for the group: `group_end` clears it when the
@@ -1284,7 +1345,7 @@ impl Session {
         d.undo.truncate(g.start);
         let changed = !Arc::ptr_eq(&d.wb, &g.wb);
         if changed && !outer {
-            push_entry(&mut d.undo, g.label, g.wb, &d.wb, g.selection);
+            push_entry(&mut d.undo, g.label, g.wb, &d.wb, g.selection, None);
             d.redo.clear();
             d.revision += 1;
         }

@@ -40,6 +40,8 @@ impl SheetApp {
             message: None,
             toast: None,
             file_list: file_sidebar::FileList::default(),
+            history_panel: crate::history_panel::HistoryPanel::default(),
+            reload_watch: crate::reload_watch::ReloadWatch::default(),
             notice: None,
             services,
             printing: Default::default(),
@@ -173,6 +175,9 @@ impl SheetApp {
         // Keep memory.yaml in step with files opened/closed by any route (menu, drop, script,
         // control channel or the list itself).
         self.sync_file_memory();
+        // Watch the open files for saves made by another program: a clean workbook reloads from
+        // disk and the status bar blinks its reload hint.
+        crate::reload_watch::poll(self, ctx);
         // Without native windows (tests, web, embedded hosts) there is no window for a new
         // engine window to take over; the flags would only pile up.
         if !self.native_windows {
@@ -248,6 +253,12 @@ impl SheetApp {
         // The language the widgets translate with this frame (see `i18n::current`).
         i18n::set_current(&ctx, self.ui.language);
         let t = theme::Tokens::get(&ctx);
+        // `setting.yaml` / `memory.yaml` are read again every few hundred milliseconds while the
+        // file list is attached, so an edited template, margin, favourite list, reload hint or
+        // dock/hidetime takes effect without a restart, even while the pane is folded.
+        if self.file_list.attached() {
+            crate::file_sidebar::poll_config(self, ui);
+        }
         // A host can turn the File tab off while Backstage is already open: close it.
         if !self.chrome.file_tab {
             self.backstage = None;
@@ -280,6 +291,9 @@ impl SheetApp {
             // above the status bar. It draws nothing unless the desktop shell attached
             // memory.yaml/setting.yaml (see file_sidebar).
             crate::file_sidebar::show(self, ui);
+            // The operation history panel sits next to the file list, on the sheet side, when
+            // the history button beside the open files is on.
+            crate::history_panel::show(self, ui);
             tabs::sheet_tabs(self, ui);
             pivot_pane::show(self, ui);
             panes::show(self, ui);

@@ -12,6 +12,16 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "cell.get", "Get Cell", [], None, "{cell?, sheet?} → value, formula, display text, style, comment, link, python {code, output, typeName, preview, stale}", has_doc, cell_get),
         cmd!(query "selection.stats", "Selection Statistics", [], None, "{} → count, sum, average, min, max", has_doc, sel_stats),
         cmd!(query "history.list", "Undo History", [], None, "{} → undo/redo labels, grouping (an undo group is open)", has_doc, history),
+        cmd!(
+            query
+            "history.steps",
+            "Operation History",
+            [],
+            None,
+            "{} → position, total, grouping, activeSheet, steps: [{index, label, state: current|done|redo, ops: [{op, ...}]}] (the undo/redo steps in chronological order, with what each changed)",
+            has_doc,
+            history_steps
+        ),
         cmd!(query "app.commands", "List Commands", [], None, "{search?} → ids, labels, params", always, list_commands),
     ]
 }
@@ -161,6 +171,11 @@ fn history(s: &mut Session, _: &Json) -> Result<Json> {
         "redo": d.redo.iter().rev().map(|e| e.label.clone()).collect::<Vec<_>>(),
         "grouping": s.in_group(d.uid),
     }))
+}
+
+fn history_steps(s: &mut Session, _: &Json) -> Result<Json> {
+    let d = s.doc()?;
+    Ok(super::history::steps(s, d))
 }
 
 fn list_commands(s: &mut Session, p: &Json) -> Result<Json> {

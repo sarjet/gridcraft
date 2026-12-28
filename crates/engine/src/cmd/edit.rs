@@ -204,6 +204,8 @@ fn undo(s: &mut Session, p: &Json) -> Result<Json> {
         let cur_wb = d.wb.clone();
         // Redo goes back to the undone edit's cells, not wherever the user clicked before undoing (#1855).
         let cur_selection = e.selection.clone();
+        // The hint keeps describing the edit, so Redo and Undo again still show what it changed.
+        let hint = e.hint.clone();
         label = e.label.clone();
         d.wb = e.wb;
         d.selection = e.selection;
@@ -214,7 +216,7 @@ fn undo(s: &mut Session, p: &Json) -> Result<Json> {
         // snapshots that already exist, but the bulk of a step (a whole-column border) is charged
         // to its snapshot only once it is undone, so the budget would drop the latest steps and
         // redoing everything would not give the workbook back (#3865). A new edit clears it.
-        crate::push_history_with_budget(&mut d.redo, label.clone(), cur_wb, &d.wb, cur_selection, usize::MAX);
+        crate::push_history_with_budget(&mut d.redo, label.clone(), cur_wb, &d.wb, cur_selection, usize::MAX, hint);
     }
     let list_kept = super::extra::keep_watch_list(&now, &mut d.wb);
     super::extra::keep_page_breaks(d, &now);
@@ -238,12 +240,14 @@ fn redo(s: &mut Session, p: &Json) -> Result<Json> {
         let Some(e) = d.redo.pop() else { break };
         let cur_wb = d.wb.clone();
         let cur_selection = d.selection.clone();
+        // The hint travels back with the step, so `history.steps` describes it the same way.
+        let hint = e.hint.clone();
         label = e.label.clone();
         d.wb = e.wb;
         d.selection = e.selection;
         super::extra::keep_view_modes(d, &cur_wb);
         super::view::keep_zoom(d, &cur_wb);
-        crate::push_history(&mut d.undo, label.clone(), cur_wb, &d.wb, cur_selection);
+        crate::push_history(&mut d.undo, label.clone(), cur_wb, &d.wb, cur_selection, hint);
     }
     let list_kept = super::extra::keep_watch_list(&now, &mut d.wb);
     super::extra::keep_page_breaks(d, &now);

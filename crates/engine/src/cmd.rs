@@ -12,6 +12,7 @@ pub mod file;
 pub mod forecast;
 pub mod format;
 pub mod formulas;
+pub(crate) mod history;
 pub mod insert;
 pub mod inspect;
 pub mod macros;
@@ -119,6 +120,18 @@ pub fn journal_params(params: &Json) -> Json {
     match params {
         Json::Object(o) => Json::Object(o.iter().filter(|(k, _)| !is_secret_param(k)).map(|(k, v)| (k.clone(), v.clone())).collect()),
         other => other.clone(),
+    }
+}
+
+/// The params kept with an undo step's history hint ([`crate::HistoryHint`]): only the small
+/// structural keys `history.steps` reads (which sheet and range, lines, count, paste target).
+/// Content such as `values`, `input` or `text` stays out: it can be megabytes, and the hint rides
+/// along with every undo snapshot.
+pub(crate) fn hint_params(params: &Json) -> Json {
+    const KEPT: [&str; 8] = ["sheet", "range", "cell", "rows", "cols", "count", "at", "to"];
+    match params {
+        Json::Object(o) => Json::Object(o.iter().filter(|(k, _)| KEPT.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()),
+        _ => Json::Object(Default::default()),
     }
 }
 
