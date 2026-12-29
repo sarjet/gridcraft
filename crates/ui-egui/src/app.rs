@@ -175,6 +175,9 @@ impl SheetApp {
         // Keep memory.yaml in step with files opened/closed by any route (menu, drop, script,
         // control channel or the list itself).
         self.sync_file_memory();
+        // Record the active workbook's new operation-history steps in memory.yaml when
+        // `local.memory.valid` is on, prune records of missing files and keep `maxfile` files.
+        self.poll_operation_memory(ctx);
         // Watch the open files for saves made by another program: a clean workbook reloads from
         // disk and the status bar blinks its reload hint.
         crate::reload_watch::poll(self, ctx);

@@ -14,7 +14,7 @@
 //! new window. Closing a dirty workbook asks to save, as File › Close does.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{Align, Align2, Color32, CursorIcon, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Value as Json, json};
@@ -33,7 +33,13 @@ const BTN: f32 = 26.0;
 const BTN_GAP: f32 = 2.0;
 const PAD_X: f32 = 8.0;
 const DIR_INDENT: f32 = 10.0;
-const COLLAPSED_W: f32 = 30.0;
+/// At most this many steps are remembered per file in `memory.yaml` (`operations`); older steps
+/// are dropped when a new one would go past the cap.
+const MAX_RECORDED_STEPS: usize = 100;
+/// How long the operation records must stay unchanged before `memory.yaml` is written.
+const OPERATIONS_SAVE_DELAY_MS: f64 = 500.0;
+/// How often nonexistent files are pruned from the operation records (monotonic ms).
+const OPERATIONS_PRUNE_INTERVAL_MS: f64 = 1000.0;
 
 /// One open workbook, in the order it is listed: grouped by directory. A workbook that has no
 /// file yet is listed by its title and has no `path` or directory.
@@ -132,6 +138,37 @@ pub struct FileList {
     /// An edit to memory.yaml brought a history in from disk that may name an open workbook: the
     /// next history sync must look even if the open documents did not change.
     history_external: bool,
+    /// True after a manual collapse: the compact pane stays folded while the pointer rests in
+    /// it, and opens when the pointer leaves and comes back. Automatic collapse leaves it false.
+    collapse_hold: bool,
+    /// The operation-history records remembered in memory.yaml (`operations`), most recently
+    /// active file first. Only the active file's records are shown, and earlier-session records
+    /// (everything up to `OperationSeen::archived_len`) are view-only.
+    operations: Vec<file_memory::FileOperations>,
+    /// Per-document recording state for the operation history.
+    operation_seen: HashMap<u64, OperationSeen>,
+    /// When the operation records last changed (monotonic ms): a memory.yaml write is due.
+    operations_changed_at: Option<f64>,
+    /// When nonexistent recorded files were last pruned (monotonic ms); `None` prunes on the
+    /// next poll (startup, a new setting or a memory.yaml edit from outside).
+    operations_checked_at: Option<f64>,
+}
+
+/// What the operation-history recorder last saw for one open document.
+#[derive(Clone, Debug)]
+struct OperationSeen {
+    /// The document's file path (keys the record in [`FileList::operations`]).
+    path: String,
+    /// `revision` of the document when it was last looked at.
+    revision: u64,
+    /// The live steps last seen, as compact record JSON strings (chronological, without the
+    /// initial-state row). A step that is new compared to this list is appended to the file's
+    /// record; undo/redo leave the list identical.
+    steps: Vec<String>,
+    /// How many records at the front of the file's record were there when this document was first
+    /// seen (earlier sessions). New steps are appended after them and are also shown as live,
+    /// clickable steps.
+    archived_len: usize,
 }
 
 impl FileList {
@@ -233,6 +270,7 @@ impl SheetApp {
             history: memory.history,
             formats,
             favourite: memory.favourite,
+            operations: memory.operations,
             width,
             seen: HashMap::new(),
             error,
@@ -257,7 +295,12 @@ impl SheetApp {
                 file_memory::remember(&mut history, path);
             }
         }
-        let memory = Memory { history, favourite: self.file_list.favourite.clone(), filespace_width: self.memory_width() };
+        let memory = Memory {
+            history,
+            favourite: self.file_list.favourite.clone(),
+            filespace_width: self.memory_width(),
+            operations: self.file_list.operations.clone(),
+        };
         if let Err(e) = self.store_memory(&memory) {
             log::warn!("file list: {e}");
         }
@@ -287,6 +330,12 @@ impl SheetApp {
             self.file_list.pane_rect = None;
             self.file_list.pointer_inside_at = None;
             self.file_list.width_changed_at = None;
+        }
+        if formats.memory != self.file_list.formats.memory {
+            // Turning recording on or changing `maxfile` starts from a clean observation: the
+            // next poll prunes missing files, trims to the new count and records the live steps.
+            self.file_list.operation_seen.clear();
+            self.file_list.operations_checked_at = None;
         }
         self.file_list.formats = formats;
     }
@@ -320,6 +369,14 @@ impl SheetApp {
             let memory = file_memory::parse_memory(&text);
             self.file_list.history = memory.history;
             self.file_list.favourite = memory.favourite;
+            if memory.operations != self.file_list.operations {
+                // An edit from outside replaces the records and starts the per-document
+                // observation afresh; our own writes have identical operations and change nothing.
+                self.file_list.operations = memory.operations;
+                self.file_list.operation_seen.clear();
+                self.file_list.operations_checked_at = None;
+                self.file_list.operations_changed_at = None;
+            }
             // The history just came from disk and may name an open workbook: the next sync has to
             // look even though the open documents themselves did not change.
             self.file_list.history_external = true;
@@ -420,9 +477,250 @@ impl SheetApp {
 
     /// Writes the remembered state as it is now. Safe to call when unattached.
     fn persist_file_memory(&self) -> Result<(), String> {
-        let memory =
-            Memory { history: self.file_list.history.clone(), favourite: self.file_list.favourite.clone(), filespace_width: self.memory_width() };
+        let memory = Memory {
+            history: self.file_list.history.clone(),
+            favourite: self.file_list.favourite.clone(),
+            filespace_width: self.memory_width(),
+            operations: self.file_list.operations.clone(),
+        };
         self.store_memory(&memory)
+    }
+
+    /// Where `path`'s operation record sits in `memory.yaml`'s `operations` list (by the same
+    /// canonical key the file list uses for its rows).
+    fn operation_record_index(&self, path: &str) -> Option<usize> {
+        let key = self.key_of(path);
+        self.file_list.operations.iter().position(|r| self.key_of(&r.path) == key)
+    }
+
+    /// How many steps `path`'s record holds.
+    fn operation_record_len(&self, path: &str) -> usize {
+        self.operation_record_index(path).map_or(0, |i| self.file_list.operations[i].steps.len())
+    }
+
+    /// Moves `path`'s record to the front (most recently used); true when the order changed.
+    fn touch_operation_record(&mut self, path: &str) -> bool {
+        let Some(i) = self.operation_record_index(path) else { return false };
+        if i == 0 {
+            return false;
+        }
+        let record = self.file_list.operations.remove(i);
+        self.file_list.operations.insert(0, record);
+        true
+    }
+
+    /// The active workbook's live steps as the compact JSON strings `memory.yaml` stores:
+    /// `{"label": "...", "ops": [...]}`, oldest first, without the initial-state row.
+    fn live_step_records(&mut self) -> Vec<String> {
+        let steps = self
+            .session
+            .run("history.steps", json!({}))
+            .ok()
+            .and_then(|data| data.get("steps").and_then(Json::as_array).cloned())
+            .unwrap_or_default();
+        steps
+            .iter()
+            .filter_map(|step| {
+                if step.get("index").and_then(Json::as_u64).unwrap_or(0) == 0 {
+                    return None;
+                }
+                let label = step.get("label").and_then(Json::as_str).unwrap_or("");
+                let ops = step.get("ops").cloned().unwrap_or_else(|| json!([]));
+                Some(json!({"label": label, "ops": ops}).to_string())
+            })
+            .collect()
+    }
+
+    /// Appends `new` to `path`'s record (creating it at the front, or moving it there), keeping at
+    /// most [`MAX_RECORDED_STEPS`] steps and `maxfile` files. `archived_len` is how many leading
+    /// steps came from earlier sessions; it shrinks when old steps are dropped so the panel never
+    /// shows a live step as an archived one.
+    fn append_operation_records(&mut self, path: &str, new: &[String], archived_len: &mut usize) {
+        let index = match self.operation_record_index(path) {
+            Some(i) => {
+                if i > 0 {
+                    let record = self.file_list.operations.remove(i);
+                    self.file_list.operations.insert(0, record);
+                }
+                0
+            }
+            None => {
+                self.file_list
+                    .operations
+                    .insert(0, file_memory::FileOperations { path: path.to_string(), steps: Vec::new() });
+                0
+            }
+        };
+        let record = &mut self.file_list.operations[index];
+        record.steps.extend(new.iter().cloned());
+        if record.steps.len() > MAX_RECORDED_STEPS {
+            let drop = record.steps.len() - MAX_RECORDED_STEPS;
+            record.steps.drain(..drop);
+            *archived_len = archived_len.saturating_sub(drop);
+        }
+        let maxfile = self.file_list.formats.memory.maxfile.max(1);
+        self.file_list.operations.truncate(maxfile);
+    }
+
+    /// Removes records of files that no longer exist and trims to `maxfile`; true when changed.
+    fn prune_operation_records(&mut self, maxfile: usize) -> bool {
+        let before = self.file_list.operations.clone();
+        self.file_list.operations.retain(|r| recorded_file_exists(&r.path));
+        self.file_list.operations.truncate(maxfile.max(1));
+        self.file_list.operations != before
+    }
+
+    /// Writes `memory.yaml` once the operation records have stopped changing for
+    /// [`OPERATIONS_SAVE_DELAY_MS`], waking the app at the deadline.
+    pub(crate) fn flush_operation_memory(&mut self, ctx: &egui::Context) {
+        let Some(changed_at) = self.file_list.operations_changed_at else { return };
+        let now = crate::monotonic_ms();
+        if now - changed_at >= OPERATIONS_SAVE_DELAY_MS {
+            self.file_list.operations_changed_at = None;
+            if let Err(e) = self.persist_file_memory() {
+                self.file_list.error = Some(e);
+            }
+        } else {
+            let left = (OPERATIONS_SAVE_DELAY_MS - (now - changed_at)).max(1.0);
+            ctx.request_repaint_after(std::time::Duration::from_millis(left.ceil() as u64));
+        }
+    }
+
+    /// Records the active workbook's new operation-history steps in `memory.yaml` when
+    /// `local.memory.valid` is true: prunes records whose files no longer exist, keeps at most
+    /// `maxfile` files and appends every new step of the active file (at most
+    /// [`MAX_RECORDED_STEPS`] kept per file, newest kept). Only the active file is observed; its
+    /// record moves to the front when it is used. Called from `logic` every frame.
+    pub(crate) fn poll_operation_memory(&mut self, ctx: &egui::Context) {
+        if !self.file_list.attached() {
+            self.file_list.operation_seen.clear();
+            self.file_list.operations_changed_at = None;
+            return;
+        }
+        let cfg = self.file_list.formats.memory;
+        if !cfg.valid {
+            // Recording is off: keep the records as loaded, write nothing new and show no archive.
+            self.file_list.operation_seen.clear();
+            self.flush_operation_memory(ctx);
+            return;
+        }
+        let now = crate::monotonic_ms();
+        let prune_due = match self.file_list.operations_checked_at {
+            None => true,
+            Some(at) => now - at >= OPERATIONS_PRUNE_INTERVAL_MS,
+        };
+        let mut changed = false;
+        let active = self.session.active().map(|d| (d.uid, d.path.clone(), d.revision));
+        if let Some((_, Some(path), _)) = &active {
+            // The active file is the most recently used one: keep it in front before trimming.
+            changed |= self.touch_operation_record(path);
+        }
+        if prune_due {
+            self.file_list.operations_checked_at = Some(now);
+            changed |= self.prune_operation_records(cfg.maxfile);
+        } else if self.file_list.operations.len() > cfg.maxfile.max(1) {
+            self.file_list.operations.truncate(cfg.maxfile.max(1));
+            changed = true;
+        }
+        // Forget recording state of closed documents and clamp archived counts of pruned records.
+        let open: HashSet<u64> = self.session.documents().iter().map(|d| d.uid).collect();
+        let lengths: HashMap<String, usize> =
+            self.file_list.operations.iter().map(|r| (self.key_of(&r.path), r.steps.len())).collect();
+        let seen_paths: Vec<(u64, String)> =
+            self.file_list.operation_seen.iter().map(|(uid, seen)| (*uid, self.key_of(&seen.path))).collect();
+        for (uid, key) in seen_paths {
+            if !open.contains(&uid) {
+                self.file_list.operation_seen.remove(&uid);
+                continue;
+            }
+            if let Some(seen) = self.file_list.operation_seen.get_mut(&uid) {
+                seen.archived_len = seen.archived_len.min(lengths.get(&key).copied().unwrap_or(0));
+            }
+        }
+        let Some((uid, path, revision)) = active else {
+            if changed {
+                self.file_list.operations_changed_at = Some(now);
+            }
+            self.flush_operation_memory(ctx);
+            return;
+        };
+        let Some(path) = path else {
+            self.file_list.operation_seen.remove(&uid);
+            if changed {
+                self.file_list.operations_changed_at = Some(now);
+            }
+            self.flush_operation_memory(ctx);
+            return;
+        };
+        let seen = self.file_list.operation_seen.get(&uid).cloned();
+        let same_path = seen.as_ref().is_some_and(|s| s.path == path);
+        let query = match &seen {
+            Some(s) if s.path == path => s.revision != revision,
+            _ => true,
+        };
+        if query {
+            let live = self.live_step_records();
+            let (new_records, next_steps, archived_len) = match &seen {
+                Some(prev) if same_path => {
+                    let cp = prev.steps.iter().zip(live.iter()).take_while(|(a, b)| a == b).count();
+                    // Undoing only shortens the live list to a prefix of what was already seen.
+                    let pure_undo = live.len() < prev.steps.len() && prev.steps.starts_with(&live);
+                    let from = if cp == live.len() {
+                        live.len()
+                    } else if cp > 0 {
+                        cp
+                    } else {
+                        // The undo stack dropped its oldest entries: the tail of the last seen
+                        // list reappears at the head of the live list, so only what follows is new.
+                        (1..=prev.steps.len().min(live.len()))
+                            .rev()
+                            .find(|&k| prev.steps[prev.steps.len() - k..] == live[..k])
+                            .unwrap_or(0)
+                    };
+                    let new_records = live[from..].to_vec();
+                    let next_steps = if pure_undo { prev.steps.clone() } else { live.clone() };
+                    (new_records, next_steps, prev.archived_len)
+                }
+                _ => {
+                    // First look at this document (or after Save As): whatever the new path's
+                    // record already holds is from earlier sessions; every live step is new.
+                    (live.clone(), live.clone(), self.operation_record_len(&path))
+                }
+            };
+            let mut archived_len = archived_len;
+            if !new_records.is_empty() {
+                self.append_operation_records(&path, &new_records, &mut archived_len);
+                changed = true;
+            }
+            self.file_list.operation_seen.insert(uid, OperationSeen { path, revision, steps: next_steps, archived_len });
+        }
+        if changed {
+            self.file_list.operations_changed_at = Some(crate::monotonic_ms());
+        }
+        self.flush_operation_memory(ctx);
+    }
+
+    /// The active workbook's operation records from earlier sessions (everything recorded before
+    /// this open), newest first, as parsed `{label, ops}` objects. Empty unless
+    /// `local.memory.valid` is true; only the active file's records are returned. The panel shows
+    /// them below the live steps as view-only rows.
+    pub fn operation_archive_for_active(&self) -> Vec<Json> {
+        if !self.file_list.formats.memory.valid {
+            return Vec::new();
+        }
+        let Some(doc) = self.session.active() else { return Vec::new() };
+        let Some(path) = doc.path.as_deref() else { return Vec::new() };
+        let Some(index) = self.operation_record_index(path) else { return Vec::new() };
+        let record = &self.file_list.operations[index];
+        let archived = match self.file_list.operation_seen.get(&doc.uid) {
+            Some(seen) if seen.path == path => seen.archived_len.min(record.steps.len()),
+            _ => record.steps.len(),
+        };
+        record.steps[..archived]
+            .iter()
+            .rev()
+            .filter_map(|s| serde_json::from_str::<Json>(s).ok())
+            .collect()
     }
 
     /// The open workbooks, one row per workbook, grouped by directory so files in the same folder
@@ -686,15 +984,14 @@ impl SheetApp {
         }
     }
 
-    /// Folds the file list into its small expander strip, or opens it again; `None` toggles.
+    /// Folds the file list into its compact form (open files, history button and operation
+    /// history stay; the file History and Favourite lists hide), or opens it again; `None` toggles.
     pub fn file_list_toggle(&mut self, collapsed: Option<bool>) -> Json {
         self.file_list.collapsed = collapsed.unwrap_or(!self.file_list.collapsed);
-        // A manual fold is not undone by the pointer resting over the old list; a manual open
-        // starts the auto-hide countdown afresh.
+        // A manual fold stays while the pointer rests in the compact pane and opens when the
+        // pointer leaves and comes back; a manual open starts the auto-hide countdown afresh.
         self.file_list.pointer_inside_at = None;
-        if self.file_list.collapsed {
-            self.file_list.pane_rect = None;
-        }
+        self.file_list.collapse_hold = self.file_list.collapsed;
         self.file_list_json()
     }
 
@@ -739,10 +1036,20 @@ impl SheetApp {
                     "width": self.file_list.width,
                     "margin": [self.file_list.formats.filespace.margin.top, self.file_list.formats.filespace.margin.right,
                                self.file_list.formats.filespace.margin.bottom, self.file_list.formats.filespace.margin.left],
+                    "openedfile": row_margin_json(self.file_list.formats.filespace.openedfile),
+                    "history": row_margin_json(self.file_list.formats.filespace.history),
+                    "favourite": row_margin_json(self.file_list.formats.filespace.favourite),
+                },
+                "memory": {
+                    "valid": self.file_list.formats.memory.valid,
+                    "maxfile": self.file_list.formats.memory.maxfile,
                 },
             },
             "error": self.file_list.error,
             "collapsed": self.file_list.collapsed,
+            "operationRecords": self.file_list.operations.iter().map(|r| json!({
+                "path": r.path, "steps": r.steps.len(),
+            })).collect::<Vec<_>>(),
             "historyPanel": { "open": self.history_panel.open },
             "reloadHint": self.reload_watch.hint_json(now),
             // The status bar preview for the active workbook (hover only changes the live bar).
@@ -758,6 +1065,22 @@ fn row_format_json(format: &file_memory::RowFormat) -> Json {
     match format {
         file_memory::RowFormat::Lines { name, dir } => json!({"name": name, "dir": dir}),
         file_memory::RowFormat::OneLine(template) => json!({"format": template}),
+    }
+}
+
+/// `[top, right, bottom, left]` of a list row's margin.
+fn row_margin_json(margin: file_memory::RowMargin) -> Json {
+    json!([margin.top, margin.right, margin.bottom, margin.left])
+}
+
+/// Whether a file named in the operation records still exists. A path that cannot be checked
+/// for a reason other than being absent (a disconnected network share, a permission problem) is
+/// kept rather than silently losing its recorded history.
+fn recorded_file_exists(path: &str) -> bool {
+    match std::fs::metadata(Path::new(path)) {
+        Ok(meta) => meta.is_file(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
     }
 }
 
@@ -850,29 +1173,35 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
         app.file_list.row_previews.clear();
         app.file_list.pane_rect = None;
         app.file_list.pointer_inside_at = None;
+        app.file_list.collapse_hold = false;
         return;
     }
-    // `local.display.filespace.hidetime`: collapse the pane after that long without the pointer
-    // in it (0 keeps it open), and open a folded pane again as the pointer moves into the file
-    // area — the strip it folded into, or where the pane was. The rectangle is the pane's from
-    // its last draw.
+    // `hidetime`: after that long without the pointer in the pane, fold the file bar into its
+    // compact form — the open-files area and the vertical history button stay, the file History
+    // and Favourite lists hide. Moving the pointer into the file area opens it fully again. A
+    // manual fold (the collapse button) stays folded while the pointer rests in the compact pane
+    // and opens when the pointer leaves and comes back.
     let hide_after_ms = app.file_list.formats.filespace.hide_after_ms;
+    let now = crate::monotonic_ms();
     let pointer_inside = ui.ctx().pointer_latest_pos().is_some_and(|pos| app.file_list.pane_rect.is_some_and(|rect| rect.contains(pos)));
-    if hide_after_ms == 0 {
-        app.file_list.pointer_inside_at = None;
-    } else if app.file_list.collapsed {
-        if pointer_inside {
+    if !pointer_inside {
+        app.file_list.collapse_hold = false;
+    }
+    if app.file_list.collapsed {
+        if pointer_inside && !app.file_list.collapse_hold {
             app.file_list.collapsed = false;
-            app.file_list.pointer_inside_at = Some(crate::monotonic_ms());
+            app.file_list.pointer_inside_at = Some(now);
         }
+    } else if hide_after_ms == 0 {
+        app.file_list.pointer_inside_at = None;
     } else if pointer_inside {
-        app.file_list.pointer_inside_at = Some(crate::monotonic_ms());
+        app.file_list.pointer_inside_at = Some(now);
     } else {
-        let now = crate::monotonic_ms();
         match app.file_list.pointer_inside_at {
             None => app.file_list.pointer_inside_at = Some(now),
             Some(since) if now - since >= hide_after_ms as f64 => {
                 app.file_list.collapsed = true;
+                app.file_list.collapse_hold = false;
                 app.file_list.pointer_inside_at = None;
             }
             Some(since) => {
@@ -882,47 +1211,28 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             }
         }
     }
+    // In the folded form the file History and Favourite lists are hidden; the open-files area,
+    // the vertical history button and the operation history panel stay visible.
+    let compact = app.file_list.collapsed;
     let t = Tokens::get(ui.ctx());
     let lang = app.ui.language;
-    if app.file_list.collapsed {
-        let mut expand = false;
-        let dock_right = app.file_list.formats.filespace.dock == Dock::Right;
-        let panel = if dock_right {
-            egui::Panel::right(("gridcraft_file_list_collapsed", true))
-        } else {
-            egui::Panel::left(("gridcraft_file_list_collapsed", false))
-        };
-        let response =
-            panel.exact_size(COLLAPSED_W).frame(egui::Frame::NONE.fill(t.ribbon).inner_margin(egui::Margin::symmetric(4, 8))).show(ui, |ui| {
-                let tip = lang.tr("Expand file list");
-                if chevron_button(ui, "»", tip, tip).clicked() {
-                    expand = true;
-                }
-            });
-        app.file_list.pane_rect = Some(response.response.rect);
-        if expand {
-            app.file_list.collapsed = false;
-            app.file_list.pointer_inside_at = Some(crate::monotonic_ms());
-        }
-        let preview = app.file_list_preview();
-        app.file_list.hint_name = preview.as_ref().map(|(name, _, _)| name.clone());
-        app.file_list.hint_dir = preview.as_ref().and_then(|(_, dir, _)| dir.clone());
-        app.file_list.hint_path = preview.and_then(|(_, _, path)| path);
-        app.file_list.row_previews.clear();
-        return;
-    }
     let open_entries = app.file_open_entries();
     let history_entries = app.file_history_entries();
     let favourite_entries = app.file_favourite_entries();
     let error = app.file_list.error.clone();
     let mut actions: Vec<Action> = Vec::new();
     let mut hovered: Option<Preview> = None;
-    let mut collapse = false;
+    let mut toggle_collapse = false;
     let mut rows: Vec<(Rect, Preview)> = Vec::new();
-    let favourite_keys: HashSet<String> = app.file_favourite_entries().iter().map(|e| app.key_of(&e.path)).collect();
-    let margin = app.file_list.formats.filespace.margin;
+    let favourite_keys: HashSet<String> = favourite_entries.iter().map(|e| app.key_of(&e.path)).collect();
+    // Spacing per list (`display.space.openedfile` / `history` / `favourite`; the earlier
+    // `filespace.margin` fills all three).
+    let space = app.file_list.formats.filespace;
+    let open_margin = space.openedfile;
+    let history_margin = space.history;
+    let fav_margin = space.favourite;
 
-    let dock_right = app.file_list.formats.filespace.dock == Dock::Right;
+    let dock_right = space.dock == Dock::Right;
     let panel = if dock_right { egui::Panel::right(("gridcraft_file_list", true)) } else { egui::Panel::left(("gridcraft_file_list", false)) };
     let response = panel
         .resizable(true)
@@ -932,9 +1242,9 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(lang.tr("Files")).font(theme::ui_bold(13.0)).color(t.text));
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let tip = lang.tr("Collapse file list");
-                    if chevron_button(ui, "«", tip, tip).clicked() {
-                        collapse = true;
+                    let (glyph, tip) = if compact { ("»", lang.tr("Expand file list")) } else { ("«", lang.tr("Collapse file list")) };
+                    if chevron_button(ui, glyph, tip, tip).clicked() {
+                        toggle_collapse = true;
                     }
                 });
             });
@@ -982,7 +1292,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                         fav_tip.as_deref(),
                         favourited,
                         row_w,
-                        margin,
+                        open_margin,
                         None,
                         None,
                     );
@@ -1012,97 +1322,101 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                     actions.push(Action::ToggleHistory);
                 }
 
-                section_divider(ui, t.ribbon_border);
-                section_heading(ui, lang.tr("History"));
-                if history_entries.is_empty() {
-                    empty_note(ui, lang.tr("No file history yet."));
-                }
-                for e in &history_entries {
-                    let key = app.key_of(&e.path);
-                    let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
-                    let close_tip = lang.tr_fill("Remove {file} from history", &[("file", &e.name)]);
-                    let favourited = favourite_keys.contains(&app.key_of(&e.path));
-                    let fav_tip = if favourited {
-                        lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)])
-                    } else {
-                        lang.tr_fill("Add {file} to favourites", &[("file", &e.name)])
-                    };
-                    let preview = preview_of_entry(&e.name, e.dir.as_deref(), Some(&e.path));
-                    let clicks = file_row(
-                        ui,
-                        "history",
-                        &key,
-                        &e.name,
-                        e.dir.as_deref(),
-                        &e.path,
-                        &e.label,
-                        false,
-                        &new_tip,
-                        Some(&close_tip),
-                        Some(&fav_tip),
-                        favourited,
-                        ui.available_width(),
-                        margin,
-                        None,
-                        None,
-                    );
-                    rows.push((clicks.rect, preview.clone()));
-                    if clicks.hovered {
-                        hovered = Some(preview);
+                // Folded: only the open files and the history button are shown. The file History
+                // and Favourite lists come back when the bar is expanded.
+                if !compact {
+                    section_divider(ui, t.ribbon_border);
+                    section_heading(ui, lang.tr("History"));
+                    if history_entries.is_empty() {
+                        empty_note(ui, lang.tr("No file history yet."));
                     }
-                    if clicks.close {
-                        actions.push(Action::Forget { path: e.path.clone() });
-                    } else if clicks.new_window {
-                        actions.push(Action::OpenInNewWindow { path: e.path.clone() });
-                    } else if clicks.favourite {
-                        actions.push(Action::ToggleFavourite { path: e.path.clone() });
-                    } else if clicks.label {
-                        actions.push(Action::OpenInCurrent { path: e.path.clone() });
+                    for e in &history_entries {
+                        let key = app.key_of(&e.path);
+                        let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
+                        let close_tip = lang.tr_fill("Remove {file} from history", &[("file", &e.name)]);
+                        let favourited = favourite_keys.contains(&app.key_of(&e.path));
+                        let fav_tip = if favourited {
+                            lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)])
+                        } else {
+                            lang.tr_fill("Add {file} to favourites", &[("file", &e.name)])
+                        };
+                        let preview = preview_of_entry(&e.name, e.dir.as_deref(), Some(&e.path));
+                        let clicks = file_row(
+                            ui,
+                            "history",
+                            &key,
+                            &e.name,
+                            e.dir.as_deref(),
+                            &e.path,
+                            &e.label,
+                            false,
+                            &new_tip,
+                            Some(&close_tip),
+                            Some(&fav_tip),
+                            favourited,
+                            ui.available_width(),
+                            history_margin,
+                            None,
+                            None,
+                        );
+                        rows.push((clicks.rect, preview.clone()));
+                        if clicks.hovered {
+                            hovered = Some(preview);
+                        }
+                        if clicks.close {
+                            actions.push(Action::Forget { path: e.path.clone() });
+                        } else if clicks.new_window {
+                            actions.push(Action::OpenInNewWindow { path: e.path.clone() });
+                        } else if clicks.favourite {
+                            actions.push(Action::ToggleFavourite { path: e.path.clone() });
+                        } else if clicks.label {
+                            actions.push(Action::OpenInCurrent { path: e.path.clone() });
+                        }
                     }
-                }
 
-                // Favourites sit at the very bottom, after the whole history section (not mixed
-                // into it or adjacent to the open rows).
-                section_divider(ui, t.ribbon_border);
-                section_heading(ui, lang.tr("Favourite"));
-                if favourite_entries.is_empty() {
-                    empty_note(ui, lang.tr("No favourite files yet."));
-                }
-                for e in &favourite_entries {
-                    let key = app.key_of(&e.path);
-                    let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
-                    // Files pinned by setting.yaml's favourite.list carry no unstar button: they
-                    // are removed by editing that list, not by memory.yaml.
-                    let fav_tip = (!e.from_config).then(|| lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)]));
-                    let preview = preview_of_entry(&e.name, e.dir.as_deref(), Some(&e.path));
-                    let clicks = file_row(
-                        ui,
-                        "favourite",
-                        &key,
-                        &e.name,
-                        e.dir.as_deref(),
-                        &e.path,
-                        &e.label,
-                        false,
-                        &new_tip,
-                        None,
-                        fav_tip.as_deref(),
-                        true,
-                        ui.available_width(),
-                        margin,
-                        configured_colour(e.font_color),
-                        configured_colour(e.back_color),
-                    );
-                    rows.push((clicks.rect, preview.clone()));
-                    if clicks.hovered {
-                        hovered = Some(preview);
+                    // Favourites sit at the very bottom, after the whole history section (not mixed
+                    // into it or adjacent to the open rows).
+                    section_divider(ui, t.ribbon_border);
+                    section_heading(ui, lang.tr("Favourite"));
+                    if favourite_entries.is_empty() {
+                        empty_note(ui, lang.tr("No favourite files yet."));
                     }
-                    if clicks.new_window {
-                        actions.push(Action::OpenInNewWindow { path: e.path.clone() });
-                    } else if clicks.favourite {
-                        actions.push(Action::ToggleFavourite { path: e.path.clone() });
-                    } else if clicks.label {
-                        actions.push(Action::OpenInCurrent { path: e.path.clone() });
+                    for e in &favourite_entries {
+                        let key = app.key_of(&e.path);
+                        let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
+                        // Files pinned by setting.yaml's favourite.list carry no unstar button: they
+                        // are removed by editing that list, not by memory.yaml.
+                        let fav_tip = (!e.from_config).then(|| lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)]));
+                        let preview = preview_of_entry(&e.name, e.dir.as_deref(), Some(&e.path));
+                        let clicks = file_row(
+                            ui,
+                            "favourite",
+                            &key,
+                            &e.name,
+                            e.dir.as_deref(),
+                            &e.path,
+                            &e.label,
+                            false,
+                            &new_tip,
+                            None,
+                            fav_tip.as_deref(),
+                            true,
+                            ui.available_width(),
+                            fav_margin,
+                            configured_colour(e.font_color),
+                            configured_colour(e.back_color),
+                        );
+                        rows.push((clicks.rect, preview.clone()));
+                        if clicks.hovered {
+                            hovered = Some(preview);
+                        }
+                        if clicks.new_window {
+                            actions.push(Action::OpenInNewWindow { path: e.path.clone() });
+                        } else if clicks.favourite {
+                            actions.push(Action::ToggleFavourite { path: e.path.clone() });
+                        } else if clicks.label {
+                            actions.push(Action::OpenInCurrent { path: e.path.clone() });
+                        }
                     }
                 }
             });
@@ -1117,10 +1431,17 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     }
     app.file_list.row_previews = rows;
 
-    if collapse {
-        app.file_list.collapsed = true;
-        app.file_list.pane_rect = None;
-        app.file_list.pointer_inside_at = None;
+    if toggle_collapse {
+        app.file_list.collapsed = !app.file_list.collapsed;
+        if app.file_list.collapsed {
+            // A manual fold stays while the pointer rests in the compact pane (it opens when the
+            // pointer leaves and comes back).
+            app.file_list.collapse_hold = true;
+            app.file_list.pointer_inside_at = None;
+        } else {
+            app.file_list.collapse_hold = false;
+            app.file_list.pointer_inside_at = Some(crate::monotonic_ms());
+        }
     }
     for action in actions {
         match action {

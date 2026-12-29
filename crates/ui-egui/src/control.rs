@@ -331,7 +331,7 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
                 (
                     "ui.fileList",
                     "Open and history files",
-                    "{} → {attached, opened: [{doc, path, label, name, dir, active, dirty}], history: [{path, label, name, dir}], settings: {opened, history}, error, collapsed, pendingReplace, hint: {name, dir}|null, hintPath}: the left file list, read from memory.yaml/setting.yaml; rows are grouped by directory and each has a name line and a gray dir line",
+                    "{} → {attached, opened: [{doc, path, label, name, dir, active, dirty}], history: [{path, label, name, dir}], favourite: [...], settings: {opened, history, favourite, warningMdi, historyFormats, reloadHint, paths, filespace: {dock, hidetime, width, margin, openedfile, history, favourite}, memory: {valid, maxfile}}, operationRecords: [{path, steps}], error, collapsed, hint: {name, dir}|null, hintPath}: the left file list, read from memory.yaml/setting.yaml; rows are grouped by directory and each has a name line and a gray dir line. `collapsed` is the compact form: the open-files list, the vertical Operation history button and the operation history panel stay; the file History and Favourite lists hide. `operationRecords` lists the files with recorded operation history in memory.yaml (`operations`, most recently used first) and how many steps each holds",
                 ),
                 (
                     "ui.fileList.open",
@@ -352,17 +352,17 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
                 (
                     "ui.fileList.toggle",
                     "Collapse or expand the file list",
-                    "{collapsed?: bool} (toggles without it) → the file list; the collapsed strip keeps a small Expand file list button",
+                    "{collapsed?: bool} (toggles without it) → the file list; folded, the file bar shows Open files, the vertical Operation history button and the Expand file list button while the file History and Favourite lists hide. A manual fold stays while the pointer rests in the compact pane and opens when the pointer leaves and comes back",
                 ),
                 (
                     "ui.fileList.reloadConfig",
                     "Reload setting.yaml",
-                    "{} re-reads setting.yaml and memory.yaml now (templates, margin, favourite list and colours, reload-hint, dock/hidetime, history, favourite, width) → the file list",
+                    "{} re-reads setting.yaml and memory.yaml now (templates, display.space dock/hidetime and per-list margins, local.memory valid/maxfile, favourite list and colours, reload-hint, history, favourite, width, operations) → the file list",
                 ),
                 (
                     "ui.history",
                     "Operation history",
-                    "{} → {open, search, doc, title, position, total, activeSheet, grouping, steps: [{index, label, state: done|current|redo, ops: [{item, op, sheet, src, dst, A, B, cellText, style?, range?, cell?, before?, after?, fromSheet?, fromRange?, cut?, count?}]}]}: the active workbook's undo/redo steps, newest last (index 0 is the initial state); `search` is the history panel's search box text (empty shows every step). `item` names the display.history template (modify, format, forecolor, backcolor, copy, cut, paste, delete, insert, add, rename); `src`/`dst` are cell/range references, `A`/`B` old/new display (values for modify, style values for format, #RRGGBB or null for forecolor/backcolor), `cellText` the source/destination cell text preview; format ops add `style` (Font Size, Font, Bold, ...); a clipboard copy/cut-paste is one copy/cut op with source and destination, clearing cells is a delete op with op clear",
+                    "{} → {open, search, doc, title, position, total, activeSheet, grouping, archived, steps: [{index, label, state: done|current|redo, ops: [{item, op, sheet, src, dst, A, B, cellText, style?, range?, cell?, before?, after?, fromSheet?, fromRange?, cut?, count?}]}]}: the active workbook's undo/redo steps, newest last (index 0 is the initial state); `search` is the history panel's search box text (empty shows every step); `archived` is how many earlier-session records of the active file (memory.yaml `operations`, shown as view-only rows below the live steps) exist. `item` names the display.history template (modify, format, forecolor, backcolor, copy, cut, paste, delete, insert, add, rename); `src`/`dst` are cell/range references, `A`/`B` old/new display (values for modify, style values for format, #RRGGBB or null for forecolor/backcolor), `cellText` the source/destination cell text preview; format ops add `style` (Font Size, Font, Bold, ...); a clipboard copy/cut-paste is one copy/cut op with source and destination, clearing cells is a delete op with op clear",
                 ),
                 (
                     "ui.history.toggle",
@@ -372,7 +372,7 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
                 (
                     "ui.history.search",
                     "Search history",
-                    "{query: string} fills the operation history's search box (empty shows every step; every whitespace-separated word must appear in a step's label, visible text or operation data, case-insensitive) → ui.history; the box sits under the panel header, level with the file list's Collapse button",
+                    "{query: string} fills the operation history's search box (empty shows every step; every whitespace-separated word must appear in a step's label, visible text or operation data, case-insensitive; matches live and archived rows) → ui.history; the box sits in the panel's header row, level with the file list's Collapse button",
                 ),
                 (
                     "ui.history.go",

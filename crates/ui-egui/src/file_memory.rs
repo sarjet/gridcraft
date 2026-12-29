@@ -1,14 +1,17 @@
 //! File memory and row formats for the left-hand file list.
 //!
-//! `memory.yaml` stores the files opened before, newest first, and `setting.yaml` stores the row
-//! formats: for the files currently open (`local.opened`) and for the history (`local.history`)
-//! each item has a `name` template for its first line and a `dir` template for its second, gray
-//! directory line; the top-level `display` mapping (also accepted as `local.display`) holds
-//! `warning-mdi`, which turns the open-time warning message box off; `filespace`, the dock side,
-//! auto-hide delay and row margin; `reload-hint`, the blink of the reload notice; and `history`,
-//! the `{item, fmt}` templates for the operation history panel; `local.path` names folders for
-//! the `{path.<name>}` placeholders; and `local.favourite.list` lists favourite files (with
-//! optional colours and wildcards) read at startup. Both are small, user-editable YAML files, so
+//! `memory.yaml` stores the files opened before, newest first, the pinned favourites, the file
+//! list's width and (when `local.memory.valid` is on) the recorded per-file operation histories,
+//! and `setting.yaml` stores the row formats: for the files currently open (`local.opened`) and
+//! for the history (`local.history`) each item has a `name` template for its first line and a
+//! `dir` template for its second, gray directory line; the top-level `display` mapping (also
+//! accepted as `local.display`) holds `warning-mdi`, which turns the open-time warning message box
+//! off; `space`, the dock side, auto-hide delay and per-list row margins (`filespace` is the
+//! earlier spelling); `reload-hint`, the blink of the reload notice; and `history`, the
+//! `{item, fmt}` templates for the operation history panel; `local.path` names folders for the
+//! `{path.<name>}` placeholders; `local.favourite.list` lists favourite files (with optional
+//! colours and wildcards) read at startup; and `local.memory` holds the operation-history
+//! recording options. Both are small, user-editable YAML files, so
 //! they are read here by hand, leniently and without a YAML dependency: a missing or malformed
 //! field falls back to its default instead of failing the whole file, and hostile input never
 //! panics. The earlier one-line form `opened: "{fne:<10} [{dir}]"` is still read and split into
@@ -140,7 +143,8 @@ impl RowMargin {
 /// clamped here so a typo or hostile number cannot push the list off the window.
 const MAX_MARGIN: u32 = 200;
 
-/// The file list's place, auto-hide and row spacing (`local.display.filespace`).
+/// The file list's place, auto-hide and row spacing (`local.display.space`, with the earlier
+/// `local.display.filespace` still read as a lower-precedence spelling).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Filespace {
     /// Which side of the sheet the list is docked on.
@@ -150,11 +154,41 @@ pub struct Filespace {
     pub hide_after_ms: u64,
     /// Space around each list item (`margin` in `setting.yaml`), in logical pixels.
     pub margin: RowMargin,
+    /// Space around each row of the open-file list (`space.openedfile.margin`).
+    pub openedfile: RowMargin,
+    /// Space around each row of the history list (`space.history.margin`).
+    pub history: RowMargin,
+    /// Space around each row of the pinned favourites (`space.favourite.margin`); when the
+    /// setting does not name it, it follows `history`.
+    pub favourite: RowMargin,
 }
 
 impl Default for Filespace {
     fn default() -> Self {
-        Self { dock: Dock::Left, hide_after_ms: 0, margin: RowMargin::default() }
+        Self {
+            dock: Dock::Left,
+            hide_after_ms: 0,
+            margin: RowMargin::default(),
+            openedfile: RowMargin::default(),
+            history: RowMargin::default(),
+            favourite: RowMargin::default(),
+        }
+    }
+}
+
+/// The operation-history recording options (`local.memory`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryConfig {
+    /// Whether every file's operation history is recorded to `memory.yaml` (`valid`; off by
+    /// default, so nothing is recorded until the user opts in).
+    pub valid: bool,
+    /// How many files' operation histories are kept (`maxfile`, clamped to 1..=100).
+    pub maxfile: usize,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self { valid: false, maxfile: 5 }
     }
 }
 
@@ -251,6 +285,9 @@ pub struct Formats {
     /// `local.favourite.list`: favourite file patterns and colours, in file order (at most
     /// [`MAX_FAVOURITE`] kept).
     pub favourite_list: Vec<FavouriteItem>,
+    /// `local.memory`: whether operation histories are recorded to `memory.yaml` and for how
+    /// many files.
+    pub memory: MemoryConfig,
 }
 
 impl Default for Formats {
@@ -265,12 +302,25 @@ impl Default for Formats {
             history_formats: Vec::new(),
             paths: Vec::new(),
             favourite_list: Vec::new(),
+            memory: MemoryConfig::default(),
         }
     }
 }
 
+/// One file's recorded operation history in `memory.yaml`: the file path and its steps, oldest
+/// first. Each step is one compact JSON object string `{"label": "...", "ops": [...]}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileOperations {
+    /// File path exactly as recorded (plain YAML scalar).
+    pub path: String,
+    /// Each step is one compact JSON object string: {"label": "...", "ops": [...]} (stored as a
+    /// single-quoted YAML scalar; single quotes doubled).
+    pub steps: Vec<String>,
+}
+
 /// The state remembered in `memory.yaml`: the closed-file history (newest first), the pinned
-/// favourite files (in the order they were added) and the file list's remembered width.
+/// favourite files (in the order they were added), the file list's remembered width and the
+/// recorded per-file operation histories.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Memory {
     pub history: Vec<String>,
@@ -278,6 +328,9 @@ pub struct Memory {
     pub favourite: Vec<String>,
     /// The file list's last dragged width in points (`filespace.width`); `None` uses the default.
     pub filespace_width: Option<u32>,
+    /// Recorded operation histories (`operations`), in file order; empty when nothing is
+    /// recorded (the default, so the rendered document is unchanged).
+    pub operations: Vec<FileOperations>,
 }
 
 /// One value of the small mapping tree read from `setting.yaml`.
@@ -302,10 +355,15 @@ enum Node {
 ///
 /// ```text
 /// display:
-///   filespace:
+///   space:
 ///     dock: right
 ///     hidetime: 5
-///     margin: [1, 0, 1, 0]
+///     openedfile:
+///       margin: [1, 0, 1, 0]
+///     history:
+///       margin: [1, 0, 1, 0]
+///     favourite:
+///       margin: [1, 0, 1, 0]
 ///   warning-mdi: false
 ///   reload-hint: [1500, 500, 3]
 ///   history:
@@ -331,31 +389,51 @@ enum Node {
 ///
 /// Display settings merge field by field, each later layer overriding only the fields it names:
 /// defaults < the legacy top-level `reload-hint` < the top-level `display` block <
-/// `local.reload-hint` < `local.display`. A `filespace` key is merged on its own (a top-level
-/// `display.filespace.dock` and a `local.display.filespace.margin` both apply), a `reload-hint`
-/// list replaces only the positions it gives, and a `history` sequence replaces the whole
-/// template list. The settings are `filespace` (`dock`, `hidetime` in seconds, `margin` with 1,
-/// 2 or 4 numbers), `warning-mdi`, `reload-hint` (`[on_ms, off_ms, count]`), `history`
+/// `local.reload-hint` < `local.display`. A `space` or legacy `filespace` block is merged on its
+/// own; within a display block the legacy `filespace` is applied first and `space` overrides it
+/// field by field, so the layout layers are defaults < top-level `display.filespace` < top-level
+/// `display.space` < `local.display.filespace` < `local.display.space`. A `reload-hint` list
+/// replaces only the positions it gives, and a `history` sequence replaces the whole template
+/// list. A `margin` written directly under `space` or `filespace` sets the base margin and all
+/// three per-list margins (`openedfile`, `history`, `favourite`); a later per-list key overrides
+/// it, and `favourite` follows `history` unless it is named directly. The settings are `space`
+/// (`dock`, `hidetime` in seconds, `margin` with 1, 2 or 4 numbers, and `openedfile`/`history`/
+/// `favourite` margins), `warning-mdi`, `reload-hint` (`[on_ms, off_ms, count]`), `history`
 /// (`{item, fmt}` templates, see [`HistoryFormat`]), `local.path` (named folders for
-/// `{path.<name>}`) and `local.favourite.list` (favourite file patterns with optional
-/// `fontcolor`/`backcolor`).
+/// `{path.<name>}`), `local.favourite.list` (favourite file patterns with optional
+/// `fontcolor`/`backcolor`) and `local.memory` (`valid`, `maxfile` clamped to 1..=100, see
+/// [`MemoryConfig`]; the top-level `memory` key is also accepted as a lower-precedence
+/// convenience).
 pub fn parse_settings(text: &str) -> Formats {
     let text = strip_bom(text);
     let lines: Vec<(usize, &str)> = logical_lines(text).collect();
     let mut pos = 0;
     let root = parse_block_map(&lines, &mut pos, lines.first().map_or(0, |line| line.0));
     let mut formats = Formats::default();
+    // Whether any layer names `favourite`'s margin directly (rather than inheriting the
+    // history margin or getting it from the legacy `margin` shorthand).
+    let mut favourite_margin_explicit = false;
     // The top-level `reload-hint` is the least specific spelling. The top-level `display` block
     // overrides it, then `local.reload-hint` and `local.display` override both, field by field,
     // whatever their order in the file.
     if let Some(hint) = last_entry(&root, "reload-hint") {
         apply_reload_hint(hint, &mut formats.reload_hint);
     }
+    // The top-level `memory` block is accepted as a convenience; `local.memory` overrides it.
+    if let Some(memory) = last_entry(&root, "memory") {
+        apply_memory_config(memory, &mut formats.memory);
+    }
     if let Some(display) = last_entry(&root, "display") {
-        apply_display_map(display, &mut formats);
+        apply_display_map(display, &mut formats, &mut favourite_margin_explicit);
     }
     if let Some(local) = last_entry(&root, "local").and_then(map_entries) {
-        apply_local_map(&local, &mut formats);
+        apply_local_map(&local, &mut formats, &mut favourite_margin_explicit);
+    }
+    // A config with `openedfile` and `history` margins but no `favourite` margin gives the
+    // favourite rows the history margin. An explicit `favourite` (or the legacy `margin`
+    // shorthand, which sets all four) keeps what it set.
+    if !favourite_margin_explicit {
+        formats.filespace.favourite = formats.filespace.history;
     }
     formats
 }
@@ -634,9 +712,10 @@ fn parse_flow_sequence_nodes(chars: &[char], start: usize) -> Option<(Vec<Node>,
     Some((items, i))
 }
 
-/// Apply `local.path`, `local.favourite.list`, `local.reload-hint`, `local.display` and the
-/// `local.opened` / `local.history` / `local.favourite` row formats to `formats`.
-fn apply_local_map(local: &[(String, Node)], formats: &mut Formats) {
+/// Apply `local.path`, `local.favourite.list`, `local.reload-hint`, `local.memory`,
+/// `local.display` and the `local.opened` / `local.history` / `local.favourite` row formats to
+/// `formats`.
+fn apply_local_map(local: &[(String, Node)], formats: &mut Formats, favourite_margin_explicit: &mut bool) {
     for (key, node) in local {
         match key.as_str() {
             "opened" | "history" => {
@@ -655,6 +734,7 @@ fn apply_local_map(local: &[(String, Node)], formats: &mut Formats) {
                 }
             }
             "reload-hint" => apply_reload_hint(node, &mut formats.reload_hint),
+            "memory" => apply_memory_config(node, &mut formats.memory),
             "path" => apply_paths(node, &mut formats.paths),
             _ => {}
         }
@@ -663,17 +743,21 @@ fn apply_local_map(local: &[(String, Node)], formats: &mut Formats) {
     // `local.reload-hint` even when the display block is written above it.
     for (key, node) in local {
         if key == "display" {
-            apply_display_map(node, formats);
+            apply_display_map(node, formats, favourite_margin_explicit);
         }
     }
 }
 
 /// Apply a `display:` mapping (the top-level `display` or `local.display`): `warning-mdi`,
-/// `filespace`, `reload-hint` and `history`. Keys from several display blocks merge field by
-/// field: a later `filespace` or `reload-hint` replaces only the fields it names, while a later
-/// `history` sequence replaces the whole template list. A malformed value changes nothing.
-fn apply_display_map(node: &Node, formats: &mut Formats) {
+/// `filespace` (legacy), `space`, `reload-hint` and `history`. Keys from several display blocks
+/// merge field by field: a later `filespace`, `space` or `reload-hint` replaces only the fields
+/// it names, while a later `history` sequence replaces the whole template list. A malformed
+/// value changes nothing.
+fn apply_display_map(node: &Node, formats: &mut Formats, favourite_margin_explicit: &mut bool) {
     let Some(entries) = map_entries(node) else { return };
+    // The legacy `filespace` block is the lower-precedence spelling within one display block, so
+    // it is applied first, whatever order the two keys appear in, and `space` overrides it field
+    // by field.
     for (key, node) in &entries {
         match key.as_str() {
             "warning-mdi" => {
@@ -695,32 +779,137 @@ fn apply_display_map(node: &Node, formats: &mut Formats) {
             _ => {}
         }
     }
+    for (key, node) in &entries {
+        if key == "space" {
+            apply_space(node, &mut formats.filespace, favourite_margin_explicit);
+        }
+    }
 }
 
-/// `display.filespace` / `local.display.filespace`: `dock: left|right`, `hidetime: <seconds>`
-/// (0 = no auto-hide) and `margin: [...]`. Each key falls back to its default on its own when
-/// missing or malformed.
+/// `display.filespace` / `local.display.filespace` (the earlier spelling):
+/// `dock: left|right`, `hidetime: <seconds>` (0 = no auto-hide) and `margin: [...]`. Each key
+/// falls back to its default on its own when missing or malformed. The `margin` shorthand sets
+/// the base margin and all three per-list margins; a later `space` block overrides them.
 fn apply_filespace(node: &Node, filespace: &mut Filespace) {
     let Some(entries) = map_entries(node) else { return };
     for (key, node) in &entries {
         match key.as_str() {
-            "dock" => {
-                if let Some(value) = scalar_value(node)
-                    && let Some(dock) = Dock::parse(&value)
-                {
-                    filespace.dock = dock;
+            "dock" => apply_dock(node, filespace),
+            "hidetime" => apply_hidetime(node, filespace),
+            "margin" => apply_shared_margin(node, filespace),
+            _ => {}
+        }
+    }
+}
+
+/// `display.space` / `local.display.space`: the current layout spelling. `dock` and `hidetime`
+/// read as in `filespace`; `openedfile`, `history` and `favourite` each hold a `margin` (or are a
+/// bare margin list), and a `margin` directly under `space` sets the base margin and all three
+/// per-list margins. Later per-list keys win, and `favourite` is marked explicit so it keeps its
+/// own margin instead of following `history`.
+fn apply_space(node: &Node, filespace: &mut Filespace, favourite_margin_explicit: &mut bool) {
+    let Some(entries) = map_entries(node) else { return };
+    for (key, node) in &entries {
+        match key.as_str() {
+            "dock" => apply_dock(node, filespace),
+            "hidetime" => apply_hidetime(node, filespace),
+            "margin" => apply_shared_margin(node, filespace),
+            "openedfile" => {
+                apply_list_margin(node, &mut filespace.openedfile);
+            }
+            "history" => {
+                apply_list_margin(node, &mut filespace.history);
+            }
+            "favourite" => {
+                let mut margin = filespace.favourite;
+                if apply_list_margin(node, &mut margin) {
+                    filespace.favourite = margin;
+                    *favourite_margin_explicit = true;
                 }
             }
-            "hidetime" => {
-                if let Some(value) = scalar_value(node)
-                    && let Ok(seconds) = value.trim().parse::<f64>()
-                    && seconds.is_finite()
-                {
-                    let seconds = seconds.clamp(0.0, MAX_HIDE_SECONDS);
-                    filespace.hide_after_ms = (seconds * 1000.0).round() as u64;
+            _ => {}
+        }
+    }
+}
+
+/// Read `dock` into `filespace`; a malformed value keeps the earlier one.
+fn apply_dock(node: &Node, filespace: &mut Filespace) {
+    if let Some(value) = scalar_value(node)
+        && let Some(dock) = Dock::parse(&value)
+    {
+        filespace.dock = dock;
+    }
+}
+
+/// Read `hidetime` (seconds) into `filespace`; a malformed or non-finite value keeps the earlier
+/// one and the delay is clamped to an hour.
+fn apply_hidetime(node: &Node, filespace: &mut Filespace) {
+    if let Some(value) = scalar_value(node)
+        && let Ok(seconds) = value.trim().parse::<f64>()
+        && seconds.is_finite()
+    {
+        let seconds = seconds.clamp(0.0, MAX_HIDE_SECONDS);
+        filespace.hide_after_ms = (seconds * 1000.0).round() as u64;
+    }
+}
+
+/// The legacy `margin` shorthand: sets the base margin and all three per-list margins. A later
+/// explicit per-list key overrides what it set.
+fn apply_shared_margin(node: &Node, filespace: &mut Filespace) {
+    let Some(margin) = margin_from_node(node) else { return };
+    filespace.margin = margin;
+    filespace.openedfile = margin;
+    filespace.history = margin;
+    filespace.favourite = margin;
+}
+
+/// One of `space.openedfile` / `space.history` / `space.favourite`: a mapping holding `margin`
+/// (`{margin: [...]}`, other keys ignored) or the bare margin list shorthand. Returns whether a
+/// well-formed margin was applied; a malformed value leaves `margin` unchanged.
+fn apply_list_margin(node: &Node, margin: &mut RowMargin) -> bool {
+    let source = match map_entries(node) {
+        Some(entries) => match last_entry(&entries, "margin") {
+            Some(node) => node.clone(),
+            None => return false,
+        },
+        None => node.clone(),
+    };
+    match margin_from_node(&source) {
+        Some(parsed) => {
+            *margin = parsed;
+            true
+        }
+        None => false,
+    }
+}
+
+/// `local.memory` (and the top-level `memory` convenience spelling): `valid` is a boolean read
+/// like other flags and `maxfile` an integer clamped to 1..=100. Malformed fields keep the earlier
+/// value.
+fn apply_memory_config(node: &Node, memory: &mut MemoryConfig) {
+    let Some(entries) = map_entries(node) else {
+        // Shorthand: `local.memory: true` / `false` only turns recording on or off and leaves
+        // `maxfile` at its current (default) value.
+        if let Some(value) = scalar_value(node)
+            && let Some(on) = parse_bool(&value)
+        {
+            memory.valid = on;
+        }
+        return;
+    };
+    for (key, node) in &entries {
+        let Some(value) = scalar_value(node) else { continue };
+        match key.as_str() {
+            "valid" => {
+                if let Some(on) = parse_bool(&value) {
+                    memory.valid = on;
                 }
             }
-            "margin" => apply_margin(node, &mut filespace.margin),
+            "maxfile" => {
+                if let Some(count) = parse_integer(&value) {
+                    memory.maxfile = count.clamp(1, 100) as usize;
+                }
+            }
             _ => {}
         }
     }
@@ -735,14 +924,15 @@ fn parse_integer(text: &str) -> Option<i128> {
     text.parse::<i128>().ok()
 }
 
-/// `local.display.filespace.margin`: `[top, right, bottom, left]` in logical pixels (CSS order).
-/// One value sets all sides, two set `[vertical, horizontal]`, four set each side; any other
-/// count keeps the default zeros. Each side is clamped to `0..=MAX_MARGIN`, and a negative or
-/// non-numeric entry counts as zero.
-fn apply_margin(node: &Node, margin: &mut RowMargin) {
-    let Some(values) = sequence_scalars(node) else { return };
+/// `local.display.filespace.margin` / `space.openedfile.margin`: `[top, right, bottom, left]` in
+/// logical pixels (CSS order). One value sets all sides, two set `[vertical, horizontal]`, four
+/// set each side; any other count is the default zeros. Each side is clamped to
+/// `0..=MAX_MARGIN`, and a negative or non-numeric entry counts as zero. `None` means the value
+/// is not a sequence at all, so the caller keeps what it had.
+fn margin_from_node(node: &Node) -> Option<RowMargin> {
+    let values = sequence_scalars(node)?;
     let side = |value: &str| parse_integer(value).map_or(0, |n| n.clamp(0, i128::from(MAX_MARGIN)) as u32);
-    *margin = match values.len() {
+    Some(match values.len() {
         1 => {
             let all = side(&values[0]);
             RowMargin { top: all, right: all, bottom: all, left: all }
@@ -754,7 +944,7 @@ fn apply_margin(node: &Node, margin: &mut RowMargin) {
         }
         4 => RowMargin { top: side(&values[0]), right: side(&values[1]), bottom: side(&values[2]), left: side(&values[3]) },
         _ => RowMargin::default(),
-    };
+    })
 }
 
 /// `reload-hint: [on_ms, off_ms, count]`: each present, numeric field replaces the matching field
@@ -901,19 +1091,26 @@ fn parse_bool(value: &str) -> Option<bool> {
 
 /// The default `setting.yaml` written when the file does not exist.
 ///
-/// It starts with the top-level `display:` block: the file list's filespace dock, auto-hide
-/// delay and row margin, the open-time warning flag, the reload-notice blink and a commented
-/// `history:` list with the default operation-history template for every item. Then `local:`
-/// has the `name`/`dir` row formats for the open files, the history and the favourites, a
-/// commented `local.path` and `local.favourite.list` example, and notes about the placeholders.
-/// It parses back to [`Formats::default`] (with no history template overrides).
+/// It starts with the top-level `display:` block: `space` with the file list's dock, auto-hide
+/// delay and per-list row margins (`openedfile`, `history` and `favourite`; the earlier
+/// `display.filespace` spelling is still read), the open-time warning flag, the reload-notice
+/// blink and a commented `history:` list with the default operation-history template for every
+/// item. Then `local:` has the `local.memory` recording options, the `name`/`dir` row formats for
+/// the open files, the history and the favourites, a commented `local.path` and
+/// `local.favourite.list` example, and notes about the placeholders. It parses back to
+/// [`Formats::default`] (with no history template overrides).
 pub fn default_settings_yaml() -> String {
     const SAMPLE_COMMENT: &str = r#"# diag.xlsx  [c:\abc], {fn}表示文件名,{e}表示拓展名,{fne}表示文件名.ext,{dir}表示文件目录"#;
     let mut yaml = String::from("display:\n");
-    yaml.push_str("  filespace:\n");
+    yaml.push_str("  space:\n");
     yaml.push_str("    dock: left # 已打开的文件这个工作区放左边或右边（left | right）\n");
     yaml.push_str("    hidetime: 0 # 秒；大于 0 时，鼠标离开文件区这么久后自动收起，移到文件区自动展开（0 不自动收起）\n");
-    yaml.push_str("    margin: [0, 0, 0, 0] # 每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值\n");
+    yaml.push_str("    openedfile:\n");
+    yaml.push_str("      margin: [0, 0, 0, 0] # 打开的文件列表：每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值\n");
+    yaml.push_str("    history:\n");
+    yaml.push_str("      margin: [0, 0, 0, 0] # 历史记录列表：每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值\n");
+    yaml.push_str("    favourite:\n");
+    yaml.push_str("      margin: [0, 0, 0, 0] # 收藏夹列表：每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；不写时沿用 history 的间距\n");
     yaml.push_str("  warning-mdi: true # 设为 false 时不显示打开文件时的警告框（警告仍显示在顶部提示条）\n");
     yaml.push_str("  reload-hint: [100, 400, 3] # 重新加载提示的闪烁：[显示毫秒, 隐藏毫秒, 次数]\n");
     yaml.push_str("  # history: 操作历史面板每一行的显示模板，每项写成 {item: 操作名, fmt: 模板}：\n");
@@ -941,6 +1138,10 @@ pub fn default_settings_yaml() -> String {
     yaml.push_str("\n# The display block above is also accepted under local.display, which overrides it\n");
     yaml.push_str("# field by field.\n");
     yaml.push_str("local:\n");
+    yaml.push_str("  # local.memory: 记录各文件的操作历史到 memory.yaml（valid 为 true 时启用，maxfile 为最多保留的文件数）\n");
+    yaml.push_str("  memory:\n");
+    yaml.push_str("    valid: false # 设为 true 时把各文件的操作历史记录到 memory.yaml\n");
+    yaml.push_str("    maxfile: 5   # 最多记录多少个文件的操作历史\n");
     yaml.push_str("  # local.path names the folders used by {path.<name>} in favourite list entries:\n");
     yaml.push_str("  #   path:\n");
     yaml.push_str("  #     drive1: d:\\drive1\n");
@@ -994,16 +1195,25 @@ pub fn default_settings_yaml() -> String {
 ///   - c:\abc\def\note2.xlsx
 /// filespace:          # the file list's remembered width
 ///   width: 320
+/// operations:         # recorded operation histories, in file order
+///   - path: D:\a.xlsx
+///     steps:
+///       - '{"label":"Enter Cell","ops":[]}'
 /// ```
 ///
 /// Block sequence items (`  - path`) and the inline form (`history: [a, b]`) are supported, with
 /// comments, blank lines, quoted scalars (double-quoted YAML escapes and single-quoted `''`) and
 /// plain scalars. An indentless block sequence (items at column zero under `history:`) is
-/// accepted too, since YAML allows it. Unknown keys and sections are ignored. Duplicates are kept
-/// as stored; [`remember`], [`forget`], [`remember_favourite`] and [`forget_favourite`] handle
-/// deduplication and limits. Never panics.
+/// accepted too, since YAML allows it. `operations` reads `- path: ...` items with a `steps:`
+/// list whose items may be single-quoted, double-quoted or plain JSON strings (`steps: []` and
+/// `operations: []` are empty); an item is kept when it names a `path` (even an empty one) or has
+/// a step, and unknown keys and malformed lines are skipped. Unknown keys and sections are
+/// ignored. Duplicates are kept as stored; [`remember`], [`forget`], [`remember_favourite`] and
+/// [`forget_favourite`] handle deduplication and limits. Operation steps are neither trimmed nor
+/// capped here. Never panics.
 pub fn parse_memory(text: &str) -> Memory {
     let text = strip_bom(text);
+    let lines: Vec<(usize, &str)> = logical_lines(text).collect();
     let mut memory = Memory::default();
     #[derive(Clone, Copy, PartialEq)]
     enum Section {
@@ -1011,10 +1221,15 @@ pub fn parse_memory(text: &str) -> Memory {
         History,
         Favourite,
         Filespace,
+        Operations,
     }
     let mut section = Section::None;
     let mut item_indent: Option<usize> = None;
-    for (indent, content) in logical_lines(text) {
+    let mut operations = OperationsState::default();
+    let mut index = 0;
+    while index < lines.len() {
+        let (indent, content) = lines[index];
+        index += 1;
         // `history:` / `favourite:` may be followed by a block sequence at the same indentation as
         // the key.
         if matches!(section, Section::History | Section::Favourite)
@@ -1026,9 +1241,24 @@ pub fn parse_memory(text: &str) -> Memory {
             push_sequence_item(&mut memory, section == Section::Favourite, content);
             continue;
         }
+        // The same indentless block sequence under `operations:`: its `- path:` items at column
+        // zero each start a new file record.
+        if section == Section::Operations
+            && indent == 0
+            && is_sequence_item(content)
+            && operations.item_indent.is_none_or(|item| item == 0)
+        {
+            operations.item_indent = Some(0);
+            operations.finish(&mut memory);
+            operations.start(content);
+            continue;
+        }
         if indent == 0 {
             section = Section::None;
             item_indent = None;
+            // A new top-level key ends an `operations` item that is still open.
+            operations.finish(&mut memory);
+            operations.item_indent = None;
             let Some((key, raw)) = split_key_value(content) else {
                 continue;
             };
@@ -1057,6 +1287,16 @@ pub fn parse_memory(text: &str) -> Memory {
                         memory.filespace_width = parse_filespace_width(value);
                     } else if value.is_empty() || value.starts_with('#') {
                         section = Section::Filespace;
+                    }
+                }
+                "operations" => {
+                    memory.operations.clear();
+                    if value.starts_with('[') {
+                        // `operations: []` clears the list; a non-empty flow list is not our
+                        // rendered shape and leaves it empty.
+                        section = Section::None;
+                    } else if value.is_empty() || value.starts_with('#') {
+                        section = Section::Operations;
                     }
                 }
                 _ => {}
@@ -1089,12 +1329,192 @@ pub fn parse_memory(text: &str) -> Memory {
                     memory.filespace_width = width_from_points(points);
                 }
             }
+            Section::Operations => operations.line(indent, content, &mut memory),
             Section::None => {}
         }
     }
+    operations.finish(&mut memory);
     memory.history.truncate(MAX_HISTORY);
     memory.favourite.truncate(MAX_FAVOURITE);
     memory
+}
+
+/// Where an `operations:` block is in its item/step structure while being read.
+#[derive(Default)]
+struct OperationsState {
+    /// Indent of the `- path:` item markers.
+    item_indent: Option<usize>,
+    /// Whether the current item is reading its `steps:` list.
+    steps: bool,
+    /// Indent of the `- '...'` step markers under that list.
+    step_indent: Option<usize>,
+    /// The item being built and whether an explicit `path` key was seen.
+    current: Option<(FileOperations, bool)>,
+}
+
+impl OperationsState {
+    /// Finish the item being built, keeping it only when a `path` key (even an empty one) or a
+    /// step was seen; a stray empty `-` is dropped.
+    fn finish(&mut self, memory: &mut Memory) {
+        if let Some((item, has_path)) = self.current.take()
+            && (has_path || !item.steps.is_empty())
+        {
+            memory.operations.push(item);
+        }
+        self.steps = false;
+        self.step_indent = None;
+    }
+
+    /// Start a new item from a `- ...` line: `- path: ...` (block mapping keys follow on deeper
+    /// lines), a bare `-` with `path:` below, or a flow mapping `- {path: ..., steps: [...]}`.
+    fn start(&mut self, content: &str) {
+        self.steps = false;
+        self.step_indent = None;
+        let rest = sequence_item_rest(content).unwrap_or("").trim_start();
+        let mut item = FileOperations::default();
+        let mut has_path = false;
+        if rest.starts_with('{') {
+            let chars: Vec<char> = rest.chars().collect();
+            if let Some((entries, _)) = parse_flow_map(&chars, 0) {
+                for (key, node) in &entries {
+                    match key.as_str() {
+                        "path" => {
+                            if let Some(value) = scalar_value(node) {
+                                item.path = value;
+                                has_path = true;
+                            }
+                        }
+                        "steps" => item.steps.extend(sequence_scalars(node).unwrap_or_default()),
+                        _ => {}
+                    }
+                }
+            }
+        } else if let Some((key, raw)) = split_key_value(rest) {
+            match key.as_str() {
+                "path" => {
+                    if let Some(value) = parse_value(raw) {
+                        item.path = value;
+                        has_path = true;
+                    }
+                }
+                "steps" => {
+                    // `- steps:` directly on the marker: read a flow list, or a block list on
+                    // the lines below.
+                    let value = raw.trim_start();
+                    if value.starts_with('[') {
+                        item.steps.extend(parse_flow_sequence(value));
+                    } else {
+                        self.steps = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.current = Some((item, has_path));
+    }
+
+    /// Read one non-top-level line inside `operations:` (a `-` item or a mapping key).
+    fn line(&mut self, indent: usize, content: &str, memory: &mut Memory) {
+        if let Some(rest) = sequence_item_rest(content) {
+            let is_step = self.steps
+                && self.item_indent.is_some_and(|item| indent > item)
+                && self.step_indent.is_none_or(|step| indent >= step);
+            if is_step {
+                self.step_indent = Some(indent);
+                if let Some((item, _)) = self.current.as_mut()
+                    && let Some(step) = parse_step_item(rest)
+                {
+                    item.steps.push(step);
+                }
+                return;
+            }
+            if self.item_indent.is_none_or(|item| indent <= item) {
+                self.item_indent = Some(indent);
+                self.finish(memory);
+                self.start(content);
+            }
+            return;
+        }
+        let Some((key, raw)) = split_key_value(content) else { return };
+        match key.as_str() {
+            "path" => {
+                // A continuation line of the current item, or an item written without a `-`
+                // marker.
+                if self.current.is_none() {
+                    self.item_indent.get_or_insert(indent);
+                    self.current = Some((FileOperations::default(), false));
+                }
+                if let Some((item, has_path)) = self.current.as_mut()
+                    && let Some(value) = parse_value(raw)
+                {
+                    item.path = value;
+                    *has_path = true;
+                }
+            }
+            "steps" => {
+                self.steps = true;
+                self.step_indent = None;
+                let value = raw.trim_start();
+                if value.starts_with('[') {
+                    if let Some((item, _)) = self.current.as_mut() {
+                        item.steps.extend(parse_flow_sequence(value));
+                    }
+                    self.steps = false;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// One step item of an `operations` record, after the `-`: a single- or double-quoted YAML scalar
+/// (decoded) or a plain JSON object/array string kept as written. `None` for an empty or
+/// malformed item, so it is skipped.
+fn parse_step_item(rest: &str) -> Option<String> {
+    let rest = rest.trim_start();
+    if rest.is_empty() || rest.starts_with('#') {
+        return None;
+    }
+    if rest.starts_with('"') || rest.starts_with('\'') {
+        return parse_value(rest);
+    }
+    if rest.starts_with('{') || rest.starts_with('[') {
+        // A plain JSON step: keep it whole, treating `#` as a comment only outside a JSON string
+        // and after whitespace, so a `#` inside a label survives.
+        let value = strip_plain_comment(rest).trim_end();
+        return (!value.is_empty()).then(|| value.to_string());
+    }
+    parse_value(rest)
+}
+
+/// The part of an unquoted value before an inline comment, where `#` inside a double-quoted JSON
+/// string is not a comment. A `#` starts a comment only at the start or after whitespace.
+fn strip_plain_comment(text: &str) -> &str {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut previous_was_space = false;
+    for (i, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            previous_was_space = false;
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                previous_was_space = false;
+            }
+            '#' if i == 0 || previous_was_space => return &text[..i],
+            _ => previous_was_space = ch.is_whitespace(),
+        }
+    }
+    text
 }
 
 /// The remembered width from `filespace.width`: a finite positive width in points, rounded and
@@ -1131,14 +1551,21 @@ fn parse_filespace_width(text: &str) -> Option<u32> {
 ///   - c:\abc\def\pinned.xlsx
 /// filespace:
 ///   width: 320
+/// operations:
+///   - path: D:\a.xlsx
+///     steps:
+///       - '{"label":"Enter Cell","ops":[]}'
 /// ```
 ///
-/// An empty history is `history: []\n`; an empty favourite list and a missing width are left out.
-/// Ordinary Windows paths stay plain scalars with their backslashes literal; a value is
-/// double-quoted and escaped only when it cannot be a safe YAML plain scalar (a comment or
-/// mapping marker, a leading indicator, surrounding whitespace, a control character, or text a
-/// YAML loader would read as a number or boolean). The output always round-trips through
-/// [`parse_memory`].
+/// An empty history is `history: []\n`; an empty favourite list, a missing width and empty
+/// `operations` are left out (so a memory without operations renders exactly as before). Ordinary
+/// Windows paths stay plain scalars with their backslashes literal; a value is double-quoted and
+/// escaped only when it cannot be a safe YAML plain scalar (a comment or mapping marker, a
+/// leading indicator, surrounding whitespace, a control character, or text a YAML loader would
+/// read as a number or boolean). Operation paths use the same rule; each step is a single-quoted
+/// scalar with its single quotes doubled (a step containing a raw newline or carriage return,
+/// which compact JSON cannot, falls back to a double-quoted scalar so it still round-trips). The
+/// output always round-trips through [`parse_memory`].
 pub fn render_memory(memory: &Memory) -> String {
     let mut out = String::new();
     render_path_list(&mut out, "history", &memory.history);
@@ -1149,6 +1576,20 @@ pub fn render_memory(memory: &Memory) -> String {
         out.push_str("filespace:\n  width: ");
         out.push_str(&width.to_string());
         out.push('\n');
+    }
+    if !memory.operations.is_empty() {
+        out.push_str("operations:\n");
+        for operation in &memory.operations {
+            out.push_str("  - path: ");
+            out.push_str(&yaml_scalar(&operation.path));
+            out.push('\n');
+            out.push_str("    steps:\n");
+            for step in &operation.steps {
+                out.push_str("      - ");
+                out.push_str(&yaml_step_scalar(step));
+                out.push('\n');
+            }
+        }
     }
     out
 }
@@ -2004,6 +2445,27 @@ fn yaml_scalar(value: &str) -> String {
     out
 }
 
+/// Render one operation step: a single-quoted YAML scalar with each `'` doubled, so a compact
+/// JSON string stays readable with its double quotes intact. A raw newline or carriage return
+/// (which compact JSON never contains) would break the single-line parser, so such a step falls
+/// back to [`yaml_scalar`] and still round-trips.
+fn yaml_step_scalar(value: &str) -> String {
+    if value.chars().any(|ch| ch == '\n' || ch == '\r') {
+        return yaml_scalar(value);
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Row formatting
 // ---------------------------------------------------------------------------
@@ -2206,7 +2668,14 @@ mod tests {
             history_formats: Vec::new(),
             paths: Vec::new(),
             favourite_list: Vec::new(),
+            memory: MemoryConfig::default(),
         }
+    }
+
+    /// A `Filespace` whose legacy `margin` shorthand set the base margin and all three per-list
+    /// margins to the same values.
+    fn shared_margin(dock: Dock, hide_after_ms: u64, margin: RowMargin) -> Filespace {
+        Filespace { dock, hide_after_ms, margin, openedfile: margin, history: margin, favourite: margin }
     }
 
     #[test]
@@ -2516,7 +2985,7 @@ display:
         let parsed = parse_settings(text);
         assert_eq!(
             parsed.filespace,
-            Filespace { dock: Dock::Right, hide_after_ms: 5000, margin: RowMargin { top: 1, right: 0, bottom: 1, left: 0 } }
+            shared_margin(Dock::Right, 5000, RowMargin { top: 1, right: 0, bottom: 1, left: 0 })
         );
         assert!(!parsed.warning_mdi);
         assert_eq!(parsed.reload_hint, ReloadHint { on_ms: 1500, off_ms: 500, count: 3 });
@@ -2562,7 +3031,7 @@ display:
         let block_flow = parse_settings("display:\n  filespace: {dock: right, margin: [1, 2]}\n  warning-mdi: false\n");
         assert_eq!(
             block_flow.filespace,
-            Filespace { dock: Dock::Right, hide_after_ms: 0, margin: RowMargin { top: 1, right: 2, bottom: 1, left: 2 } }
+            shared_margin(Dock::Right, 0, RowMargin { top: 1, right: 2, bottom: 1, left: 2 })
         );
         assert!(!block_flow.warning_mdi);
 
@@ -2589,7 +3058,7 @@ local:\n  reload-hint: [150, 260, 4]\n  display:\n    reload-hint: [170]\n    fi
         assert_eq!(parsed.reload_hint, ReloadHint { on_ms: 170, off_ms: 260, count: 4 });
         assert_eq!(
             parsed.filespace,
-            Filespace { dock: Dock::Right, hide_after_ms: 5000, margin: RowMargin { top: 5, right: 0, bottom: 5, left: 0 } },
+            shared_margin(Dock::Right, 5000, RowMargin { top: 5, right: 0, bottom: 5, left: 0 }),
             "a top-level dock/hidetime and a local.display margin both apply"
         );
         assert!(parsed.warning_mdi, "local.display.warning-mdi overrides display.warning-mdi");
@@ -2623,7 +3092,7 @@ display:\n  reload-hint: [130, 240, 3]\n  filespace:\n    dock: right\n    hidet
         assert_eq!(parsed.reload_hint, ReloadHint { on_ms: 170, off_ms: 260, count: 4 });
         assert_eq!(
             parsed.filespace,
-            Filespace { dock: Dock::Right, hide_after_ms: 5000, margin: RowMargin { top: 5, right: 0, bottom: 5, left: 0 } }
+            shared_margin(Dock::Right, 5000, RowMargin { top: 5, right: 0, bottom: 5, left: 0 })
         );
     }
 
@@ -2885,6 +3354,22 @@ other:
             "display:\n  history:\n    - [a]\n    - {item: {nested: x}, fmt: nope}\n",
             "display:\n  filespace:\n    margin: [1, 2, 3, 4]\n  warning-mdi: false\n  reload-hint: [1500, 500, 3]\n",
             "display:\n  filespace: {dock: right}\n  history: {item: x, fmt: y}\n",
+            "display:\n  space: [1, 2]\n",
+            "display:\n  space: {",
+            "display:\n  space:\n    - a\n    - b\n",
+            "display:\n  space:\n    dock: [right]\n    hidetime: [5]\n",
+            "display:\n  space:\n    margin: [1, 2, 3, 4]\n    openedfile:\n      margin: [1, 2, 3]\n    history: nope\n    favourite: {margin: [\"x\", {a: b}]}\n",
+            "display: {space: {openedfile: [1, 2], history: {margin: [3]}, favourite: {margin: [4], other: x}}}\n",
+            "display:\n  space:\n    openedfile:\n      margin:\n        - 1\n        - x\n    favourite: [999]\n",
+            "display:\n  space:\n    openedfile: {margin: {nested: [1]}}\n    history: []\n    favourite: []\n",
+            "display:\n  space:\n    openedfile: {margin: [1, 2, 3, 4]}\n  filespace:\n    margin: [5]\n  space:\n    history: [6]\n",
+            "local:\n  memory:\n    valid: [true]\n    maxfile: {n: 5}\n",
+            "local: {memory: {valid: true, maxfile: 999999999999999999999999999999}}",
+            "local:\n  memory: [a]\n",
+            "local:\n  memory:\n    valid: maybe\n    maxfile: 99999999999999999999999999999999\n",
+            "memory: {valid: yes, maxfile: -1}\n",
+            "local:\n  memory:\n\tvalid: true\n",
+            "local:\n  memory: {",
         ];
         for text in inputs {
             let parsed = parse_settings(text);
@@ -2892,6 +3377,8 @@ other:
             let _ = parsed.history.lines("c:/a/diag.xlsx");
             let _ = parsed.warning_mdi;
             let _ = parsed.history_formats.len();
+            let _ = parsed.filespace;
+            let _ = parsed.memory;
         }
         assert_eq!(
             parse_settings("local:\n  opened: 1\n  history: true\n"),
@@ -2903,10 +3390,15 @@ other:
     fn default_settings_yaml_starts_with_display_and_roundtrips() {
         let yaml = default_settings_yaml();
         let sample = r#"display:
-  filespace:
+  space:
     dock: left # 已打开的文件这个工作区放左边或右边（left | right）
     hidetime: 0 # 秒；大于 0 时，鼠标离开文件区这么久后自动收起，移到文件区自动展开（0 不自动收起）
-    margin: [0, 0, 0, 0] # 每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值
+    openedfile:
+      margin: [0, 0, 0, 0] # 打开的文件列表：每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值
+    history:
+      margin: [0, 0, 0, 0] # 历史记录列表：每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值
+    favourite:
+      margin: [0, 0, 0, 0] # 收藏夹列表：每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；不写时沿用 history 的间距
   warning-mdi: true # 设为 false 时不显示打开文件时的警告框（警告仍显示在顶部提示条）
   reload-hint: [100, 400, 3] # 重新加载提示的闪烁：[显示毫秒, 隐藏毫秒, 次数]
 "#;
@@ -2922,7 +3414,7 @@ other:
         assert_eq!(parse_settings(&yaml), Formats::default());
         assert!(parse_settings(&yaml).history_formats.is_empty(), "the history templates are only a commented example");
 
-        assert_eq!(parse_settings(&yaml).filespace, Filespace::default(), "the default docks left and never auto-hides");
+        assert_eq!(parse_settings(&yaml).filespace, Filespace::default(), "the default docks left, never auto-hides and has no margins");
         assert_eq!(parse_settings(&yaml.replace("hidetime: 0", "hidetime: 5")).filespace.hide_after_ms, 5000);
         assert_eq!(parse_settings(&yaml.replace("dock: left", "dock: right")).filespace.dock, Dock::Right);
         assert_eq!(yaml.lines().filter(|line| line.starts_with("    name:")).count(), 3);
@@ -2940,8 +3432,21 @@ other:
             ReloadHint { on_ms: 50, off_ms: 250, count: 2 }
         );
         assert_eq!(
-            parse_settings(&yaml.replace("margin: [0, 0, 0, 0]", "margin: [1, 0, 1, 0]")).filespace.margin,
+            parse_settings(&yaml.replace(
+                "    openedfile:\n      margin: [0, 0, 0, 0]",
+                "    openedfile:\n      margin: [1, 0, 1, 0]",
+            ))
+            .filespace
+            .openedfile,
             RowMargin { top: 1, right: 0, bottom: 1, left: 0 }
+        );
+        assert!(
+            yaml.contains("  memory:\n    valid: false # 设为 true 时把各文件的操作历史记录到 memory.yaml\n    maxfile: 5   # 最多记录多少个文件的操作历史\n"),
+            "{yaml}"
+        );
+        assert_eq!(
+            parse_settings(&yaml.replace("valid: false", "valid: true").replace("maxfile: 5", "maxfile: 8")).memory,
+            MemoryConfig { valid: true, maxfile: 8 }
         );
         let fav = parse_settings("local:\n  favourite:\n    name: \"{fn}\"\n    dir: \"<{dir}>\"\n");
         assert_eq!(fav.favourite, RowFormat::Lines { name: "{fn}".to_string(), dir: "<{dir}>".to_string() });
@@ -3054,6 +3559,7 @@ filespace:
             history: (0..8).map(|i| format!(r"c:\h\note{i}.xlsx")).collect(),
             favourite: vec![r"c:\pin\b.xlsx".to_string(), r"c:\pin\a #1.xlsx".to_string()],
             filespace_width: Some(355),
+            ..Memory::default()
         };
         // Rendering writes the two lists and the width; reading it back keeps the favourite order
         // and the width, and only the newest MAX_HISTORY (five) history entries.
@@ -3071,7 +3577,7 @@ filespace:
         assert_eq!(render_memory(&Memory { history: vec![r"c:\a.xlsx".to_string()], ..Memory::default() }), "history:\n  - c:\\a.xlsx\n");
         assert_eq!(render_memory(&Memory::default()), "history: []\n");
         assert_eq!(
-            render_memory(&Memory { history: vec![], favourite: vec![r"c:\p.xlsx".to_string()], filespace_width: None }),
+            render_memory(&Memory { history: vec![], favourite: vec![r"c:\p.xlsx".to_string()], filespace_width: None, ..Memory::default() }),
             "history: []\nfavourite:\n  - c:\\p.xlsx\n"
         );
         assert_eq!(parse_memory(&render_memory(&Memory::default())), Memory::default());
@@ -3192,11 +3698,36 @@ other:
             "filespace:\n  width: NaN\n  width: -1",
             "filespace:\n  width: 1e999\n  nested: {width: 100}",
             "favourite:\n  - c:\\a.xlsx\nfilespace:\n  width: 320\nhistory:\n  - c:\\h.xlsx\n  - c:\\i.xlsx\n",
+            "operations",
+            "operations:",
+            "operations: [",
+            "operations: [{}]",
+            "operations: [{path: x}]",
+            "operations: {",
+            "operations:\n  -\n  -",
+            "operations:\n  - path",
+            "operations:\n  - path:\n    steps:",
+            "operations:\n\t- path: x",
+            "operations:\n  - {path: \"bad",
+            "operations:\n  - {path: [a, b], steps: {n: 1}}",
+            "operations:\n  - path: D:\\a.xlsx\n    steps:\n      - \"unterminated",
+            "operations:\n  - path: D:\\a.xlsx\n    steps:\n      - ",
+            "operations:\n  - path: D:\\a.xlsx\n    steps:\n      - 'unterminated",
+            "operations:\n  - path: D:\\a.xlsx\n    steps:\n      - {\"a\": [1, {\"b\": \"#\"}]}\n      - # only a comment\n      - 'it''s' # comment\n",
+            "operations:\n  - path: D:\\a.xlsx\n    steps: [\n",
+            "operations:\n  - path: D:\\a.xlsx\n    steps: ['x', \"y\", {a: b}]\n",
+            "operations:\n  - path: true\n    steps:\n      - true\n",
+            "operations:\n  - steps:\n      - x\n",
+            "operations:\n  - path: D:\\a.xlsx\n  - path: D:\\b.xlsx\nhistory:\n  - c:\\h.xlsx\n",
+            "operations:\n  - path: D:\\a.xlsx\n    steps:\n      - x\n  - path: D:\\b.xlsx\n    steps:\n      - y\nfavourite:\n  - c:\\p.xlsx\n",
+            "operations:\n  - path: D:\\a.xlsx\n    steps:\n      - \u{2028}\n      - 🦀\n      - \u{feff}\n",
+            "operations:\n- path: D:\\a.xlsx\n  steps:\n  - x\nfilespace:\n  width: 300\n",
         ];
         for text in inputs {
             let parsed = parse_memory(text);
             assert!(parsed.history.len() <= MAX_HISTORY);
             assert!(parsed.favourite.len() <= MAX_FAVOURITE);
+            let _ = render_memory(&parsed);
         }
     }
 
@@ -3246,6 +3777,169 @@ other:
         assert!(rendered.contains("  - \"-dash-start.xlsx\"\n"), "{rendered}");
         assert!(rendered.contains("  - \"true\"\n"), "{rendered}");
         assert!(rendered.contains("  - \"\"\n"), "{rendered}");
+    }
+
+    #[test]
+    fn memory_operations_render_exactly_and_roundtrip_quotes_backslashes_and_unicode() {
+        // The rendered shape: after history/favourite/filespace, only when operations is non-empty.
+        let simple = Memory {
+            operations: vec![FileOperations {
+                path: r"D:\a.xlsx".to_string(),
+                steps: vec![
+                    r#"{"label":"Enter Cell","ops":[]}"#.to_string(),
+                    r#"{"label":"B","ops":[1]}"#.to_string(),
+                ],
+            }],
+            ..Memory::default()
+        };
+        assert_eq!(
+            render_memory(&simple),
+            r#"history: []
+operations:
+  - path: D:\a.xlsx
+    steps:
+      - '{"label":"Enter Cell","ops":[]}'
+      - '{"label":"B","ops":[1]}'
+"#
+        );
+        assert_eq!(parse_memory(&render_memory(&simple)), simple);
+
+        // Empty operations add no key at all, so the earlier outputs stay byte-identical.
+        let plain = Memory { history: vec![r"c:\h.xlsx".to_string()], ..Memory::default() };
+        assert_eq!(render_memory(&plain), "history:\n  - c:\\h.xlsx\n");
+        assert!(!render_memory(&plain).contains("operations:"));
+
+        // Quotes, backslashes, a comment marker, unicode and an empty step all round-trip; an
+        // empty path and an explicit empty steps list keep their entries.
+        let awkward = Memory {
+            history: vec![r"c:\h.xlsx".to_string()],
+            favourite: vec![r"c:\pin.xlsx".to_string()],
+            filespace_width: Some(320),
+            operations: vec![
+                FileOperations {
+                    path: r"D:\a.xlsx".to_string(),
+                    steps: vec![
+                        r#"{"label":"Enter Cell","ops":[{"cell":"A1","value":"it's a \"test\""}]}"#.to_string(),
+                        r#"{"label":"O'Brien \\ #1 🦀 中文","ops":[]}"#.to_string(),
+                        "line\nbreak".to_string(),
+                        String::new(),
+                    ],
+                },
+                FileOperations { path: r"c:\notes\sharp #2.xlsx".to_string(), steps: vec![] },
+                FileOperations { path: "  spaced  ".to_string(), steps: vec![r#"{"label":"x","ops":[]}"#.to_string()] },
+                FileOperations { path: String::new(), steps: vec![r#"{"label":"empty path","ops":[]}"#.to_string()] },
+                FileOperations { path: "O'Brien.xlsx".to_string(), steps: vec!["one".to_string()] },
+            ],
+        };
+        let rendered = render_memory(&awkward);
+        // Single quotes in a step are doubled inside the single-quoted YAML scalar.
+        assert!(rendered.contains(r#"      - '{"label":"O''Brien \\ #1 🦀 中文","ops":[]}'"#), "{rendered}");
+        // The JSON's own double quotes and backslashes stay readable (not escaped).
+        assert!(rendered.contains(r#"      - '{"label":"Enter Cell","ops":[{"cell":"A1","value":"it''s a \"test\""}]}'"#), "{rendered}");
+        // Ordinary Windows paths stay plain; a path with a comment marker is quoted and escaped.
+        assert!(rendered.contains("  - path: D:\\a.xlsx\n"), "{rendered}");
+        assert!(rendered.contains("  - path: \"c:\\\\notes\\\\sharp #2.xlsx\"\n"), "{rendered}");
+        assert!(rendered.contains("  - path: \"  spaced  \"\n"), "{rendered}");
+        assert!(rendered.contains("  - path: \"\"\n"), "{rendered}");
+        assert!(rendered.contains("  - path: O'Brien.xlsx\n"), "{rendered}");
+        // The raw newline step falls back to a double-quoted scalar so the line stays one item.
+        assert!(rendered.contains("      - \"line\\nbreak\"\n"), "{rendered}");
+        // The operations come after history/favourite/filespace.
+        let operations_at = rendered.find("\noperations:\n").expect("an operations block");
+        assert!(rendered.find("filespace:\n  width: 320\n").is_some_and(|at| at < operations_at), "{rendered}");
+        assert_eq!(parse_memory(&rendered), awkward);
+        // Rendering the parsed memory again is stable.
+        assert_eq!(render_memory(&parse_memory(&rendered)), rendered);
+    }
+
+    #[test]
+    fn memory_operations_parse_quoted_plain_and_empty_forms() {
+        let text = r##"operations:
+  - path: D:\a.xlsx
+    steps:
+      - '{"label":"Enter Cell","ops":[]}'
+      - "{\"label\":\"Tab\",\"ops\":[]}"
+      - {"label":"Plain","ops":[{"n":"# not a comment"}]}
+      - plain label
+  - path: "C:\\b c.xlsx"
+    steps: []
+  - path: D:\empty.xlsx
+    steps:
+"##;
+        let m = parse_memory(text);
+        assert_eq!(m.operations.len(), 3);
+        assert_eq!(m.operations[0].path, r"D:\a.xlsx");
+        assert_eq!(
+            m.operations[0].steps,
+            vec![
+                r#"{"label":"Enter Cell","ops":[]}"#.to_string(),
+                r#"{"label":"Tab","ops":[]}"#.to_string(),
+                r##"{"label":"Plain","ops":[{"n":"# not a comment"}]}"##.to_string(),
+                "plain label".to_string(),
+            ]
+        );
+        assert_eq!(m.operations[1], FileOperations { path: r"C:\b c.xlsx".to_string(), steps: vec![] });
+        assert_eq!(m.operations[2], FileOperations { path: r"D:\empty.xlsx".to_string(), steps: vec![] });
+
+        // `operations: []` and a missing key are empty; duplicate paths stay as parsed, in order.
+        assert_eq!(parse_memory("operations: []\n").operations, Vec::<FileOperations>::new());
+        assert_eq!(parse_memory("history:\n  - c:\\a.xlsx\n").operations, Vec::<FileOperations>::new());
+        let dup = parse_memory(
+            "operations:\n  - path: D:\\same.xlsx\n    steps:\n      - 'one'\n  - path: D:\\same.xlsx\n    steps:\n      - 'two'\n",
+        );
+        assert_eq!(dup.operations.len(), 2);
+        assert_eq!(dup.operations[0].steps, vec!["one".to_string()]);
+        assert_eq!(dup.operations[1].steps, vec!["two".to_string()]);
+        assert_eq!(dup.operations[0].path, dup.operations[1].path);
+
+        // Steps are kept as written, without trimming or a parser-side cap.
+        let many: Vec<String> = (0..50).map(|i| format!("{{\"label\":\"s{i}\",\"ops\":[]}}")).collect();
+        let mut written = String::from("operations:\n  - path: D:\\many.xlsx\n    steps:\n");
+        for step in &many {
+            written.push_str("      - '");
+            written.push_str(step);
+            written.push_str("'\n");
+        }
+        assert_eq!(parse_memory(&written).operations[0].steps, many);
+
+        // Sections after operations still parse, and an indentless operations list works.
+        let after = parse_memory(
+            "operations:\n  - path: D:\\a.xlsx\n    steps:\n      - 'one'\nhistory:\n  - c:\\h.xlsx\nfilespace:\n  width: 300\n",
+        );
+        assert_eq!(after.operations.len(), 1);
+        assert_eq!(after.operations[0].steps, vec!["one".to_string()]);
+        assert_eq!(after.history, vec![r"c:\h.xlsx".to_string()]);
+        assert_eq!(after.filespace_width, Some(300));
+        let indentless = parse_memory(
+            "operations:\n- path: D:\\a.xlsx\n  steps:\n  - 'one'\n- path: D:\\b.xlsx\n  steps:\n  - 'two'\n",
+        );
+        assert_eq!(
+            indentless.operations,
+            vec![
+                FileOperations { path: r"D:\a.xlsx".to_string(), steps: vec!["one".to_string()] },
+                FileOperations { path: r"D:\b.xlsx".to_string(), steps: vec!["two".to_string()] },
+            ]
+        );
+        // A flow item, a step written below a bare `-`, and flow steps are read too.
+        let forms = parse_memory(
+            "operations:\n  - {path: \"D:\\\\flow.xlsx\", steps: ['one', \"two\"]}\n  -\n    path: D:\\bare.xlsx\n    steps:\n      - three\n  - path: D:\\flowsteps.xlsx\n    steps: ['a', 'b']\n",
+        );
+        assert_eq!(forms.operations.len(), 3);
+        assert_eq!(forms.operations[0], FileOperations { path: r"D:\flow.xlsx".to_string(), steps: vec!["one".to_string(), "two".to_string()] });
+        assert_eq!(forms.operations[1], FileOperations { path: r"D:\bare.xlsx".to_string(), steps: vec!["three".to_string()] });
+        assert_eq!(forms.operations[2], FileOperations { path: r"D:\flowsteps.xlsx".to_string(), steps: vec!["a".to_string(), "b".to_string()] });
+        // Malformed records and stray lines are skipped without losing the valid entries around
+        // them, and a stray empty `-` is dropped.
+        let damaged = parse_memory(
+            "operations:\n  - path: D:\\keep.xlsx\n    steps:\n      - 'ok'\n      - \"bad\n      - \n  - \n  - path: D:\\also.xlsx\n    steps:\n      - 'yes'\n",
+        );
+        assert_eq!(
+            damaged.operations,
+            vec![
+                FileOperations { path: r"D:\keep.xlsx".to_string(), steps: vec!["ok".to_string()] },
+                FileOperations { path: r"D:\also.xlsx".to_string(), steps: vec!["yes".to_string()] },
+            ]
+        );
     }
 
     #[test]
@@ -3374,6 +4068,150 @@ other:
         assert_eq!(margin("local: {display: {filespace: {margin: [1, 0, 1, 0]}}}"), RowMargin { top: 1, right: 0, bottom: 1, left: 0 });
         let block_flow = margin("local:\n  display:\n    filespace: {dock: right, margin: [2, 4]}\n");
         assert_eq!(block_flow, RowMargin { top: 2, right: 4, bottom: 2, left: 4 });
+    }
+
+    #[test]
+    fn display_space_parses_per_list_margins_and_falls_back_to_history() {
+        let space = |yaml: &str| parse_settings(yaml).filespace;
+        // The user's new layout: dock and hidetime as before, plus one margin per list.
+        let text = r#"
+display:
+  space:
+    dock: right
+    hidetime: 5
+    openedfile:
+      margin: [1, 0, 1, 0]
+    history:
+      margin: [2, 0, 2, 0]
+    favourite:            # optional; if omitted, inherits history margin
+      margin: [3, 0, 3, 0]
+"#;
+        let parsed = space(text);
+        assert_eq!(parsed.dock, Dock::Right);
+        assert_eq!(parsed.hide_after_ms, 5000);
+        assert_eq!(parsed.openedfile, RowMargin { top: 1, right: 0, bottom: 1, left: 0 });
+        assert_eq!(parsed.history, RowMargin { top: 2, right: 0, bottom: 2, left: 0 });
+        assert_eq!(parsed.favourite, RowMargin { top: 3, right: 0, bottom: 3, left: 0 });
+        assert_eq!(parsed.margin, RowMargin::default(), "per-list margins do not change the base margin");
+
+        // Without a favourite key the favourite rows follow the history margin.
+        let inherits = space("display:\n  space:\n    openedfile:\n      margin: [1, 0, 1, 0]\n    history:\n      margin: [2, 0, 2, 0]\n");
+        assert_eq!(inherits.openedfile, RowMargin { top: 1, right: 0, bottom: 1, left: 0 });
+        assert_eq!(inherits.favourite, inherits.history);
+        assert_eq!(inherits.favourite, RowMargin { top: 2, right: 0, bottom: 2, left: 0 });
+
+        // A bare list is shorthand for {margin: [...]}; other keys in a list mapping are ignored.
+        let shorthand = space("display:\n  space:\n    openedfile: [4, 0, 4, 0]\n    history: {margin: [5, 0, 5, 0], other: [9]}\n");
+        assert_eq!(shorthand.openedfile, RowMargin { top: 4, right: 0, bottom: 4, left: 0 });
+        assert_eq!(shorthand.history, RowMargin { top: 5, right: 0, bottom: 5, left: 0 });
+        assert_eq!(shorthand.favourite, shorthand.history);
+
+        // Flow mappings, nested and inline.
+        let flow = space(
+            "display: {space: {dock: right, hidetime: 2.5, openedfile: {margin: [1, 2]}, history: [3], favourite: {margin: [4, 5, 6, 7]}}}\n",
+        );
+        assert_eq!(flow.dock, Dock::Right);
+        assert_eq!(flow.hide_after_ms, 2500);
+        assert_eq!(flow.openedfile, RowMargin { top: 1, right: 2, bottom: 1, left: 2 });
+        assert_eq!(flow.history, RowMargin { top: 3, right: 3, bottom: 3, left: 3 });
+        assert_eq!(flow.favourite, RowMargin { top: 4, right: 5, bottom: 6, left: 7 });
+
+        // local.display.space works the same way and overrides the top-level block field by field.
+        let local = space(
+            "display:\n  space:\n    dock: right\n    openedfile:\n      margin: [1, 0, 1, 0]\nlocal:\n  display:\n    space:\n      history:\n        margin: [7, 0, 7, 0]\n",
+        );
+        assert_eq!(local.dock, Dock::Right);
+        assert_eq!(local.openedfile, RowMargin { top: 1, right: 0, bottom: 1, left: 0 });
+        assert_eq!(local.history, RowMargin { top: 7, right: 0, bottom: 7, left: 0 });
+        assert_eq!(local.favourite, local.history);
+
+        // Malformed values leave their own field alone without disturbing the other keys.
+        let bad = space(
+            "display:\n  space:\n    dock: sideways\n    hidetime: soon\n    openedfile: wide\n    history:\n      margin: [1, 2, 3]\n    favourite: {margin: nope}\n",
+        );
+        assert_eq!(bad, Filespace::default());
+        let partial = space("display:\n  space:\n    openedfile:\n      margin: [6, 0, 6, 0]\n    history:\n      margin: [1, 2, 3]\n");
+        assert_eq!(partial.openedfile, RowMargin { top: 6, right: 0, bottom: 6, left: 0 });
+        assert_eq!(partial.history, RowMargin::default(), "a malformed margin count is the default zeros");
+    }
+
+    #[test]
+    fn display_space_overrides_legacy_filespace_and_keeps_it_working() {
+        // The legacy filespace block still sets dock, hidetime and the shared margin, which also
+        // sets all three per-list margins; the space block then overrides them per list.
+        let parsed = parse_settings(
+            "display:\n  filespace:\n    dock: right\n    hidetime: 5\n    margin: [1, 2]\n  space:\n    history:\n      margin: [7, 0, 7, 0]\n",
+        )
+        .filespace;
+        assert_eq!(parsed.dock, Dock::Right);
+        assert_eq!(parsed.hide_after_ms, 5000);
+        assert_eq!(parsed.margin, RowMargin { top: 1, right: 2, bottom: 1, left: 2 });
+        assert_eq!(parsed.openedfile, RowMargin { top: 1, right: 2, bottom: 1, left: 2 });
+        assert_eq!(parsed.history, RowMargin { top: 7, right: 0, bottom: 7, left: 0 });
+        assert_eq!(parsed.favourite, parsed.history, "favourite follows the overridden history margin");
+
+        // Within one display block the legacy filespace loses to space whatever order they appear
+        // in, field by field.
+        for text in [
+            "display:\n  filespace:\n    dock: left\n    margin: [1, 0, 1, 0]\n  space:\n    dock: right\n    openedfile:\n      margin: [2, 0, 2, 0]\n",
+            "display:\n  space:\n    dock: right\n    openedfile:\n      margin: [2, 0, 2, 0]\n  filespace:\n    dock: left\n    margin: [1, 0, 1, 0]\n",
+        ] {
+            let parsed = parse_settings(text).filespace;
+            assert_eq!(parsed.dock, Dock::Right, "{text}");
+            assert_eq!(parsed.openedfile, RowMargin { top: 2, right: 0, bottom: 2, left: 0 }, "{text}");
+            assert_eq!(parsed.history, RowMargin { top: 1, right: 0, bottom: 1, left: 0 }, "{text}");
+            assert_eq!(parsed.favourite, parsed.history, "{text}");
+        }
+
+        // defaults < top display.filespace < top display.space < local.display.filespace <
+        // local.display.space: a local legacy filespace margin sets the shared margin, then a
+        // local space history margin overrides only history.
+        let layered = parse_settings(
+            "display:\n  space:\n    dock: right\n    openedfile:\n      margin: [1, 0, 1, 0]\n    history:\n      margin: [2, 0, 2, 0]\nlocal:\n  display:\n    filespace:\n      margin: [5, 0, 5, 0]\n    space:\n      history:\n        margin: [6, 0, 6, 0]\n",
+        )
+        .filespace;
+        assert_eq!(layered.margin, RowMargin { top: 5, right: 0, bottom: 5, left: 0 });
+        assert_eq!(layered.openedfile, RowMargin { top: 5, right: 0, bottom: 5, left: 0 });
+        assert_eq!(layered.history, RowMargin { top: 6, right: 0, bottom: 6, left: 0 });
+        assert_eq!(layered.favourite, layered.history);
+    }
+
+    #[test]
+    fn local_memory_config_parses_valid_and_maxfile_with_defaults_and_clamping() {
+        let memory = |yaml: &str| parse_settings(yaml).memory;
+        assert_eq!(MemoryConfig::default(), MemoryConfig { valid: false, maxfile: 5 });
+        assert_eq!(parse_settings("").memory, MemoryConfig { valid: false, maxfile: 5 });
+        assert_eq!(parse_settings("local:\n  memory:\n    valid: true\n    maxfile: 5\n").memory, MemoryConfig { valid: true, maxfile: 5 });
+        for raw in ["true", "TRUE", "yes", "on", "1"] {
+            assert!(memory(&format!("local:\n  memory:\n    valid: {raw}\n")).valid, "{raw}");
+        }
+        for raw in ["false", "no", "off", "0"] {
+            assert!(!memory(&format!("local:\n  memory:\n    valid: {raw}\n")).valid, "{raw}");
+        }
+        assert_eq!(memory("local:\n  memory:\n    maxfile: 100\n").maxfile, 100);
+        assert_eq!(memory("local:\n  memory:\n    maxfile: 101\n").maxfile, 100);
+        assert_eq!(memory("local:\n  memory:\n    maxfile: 999999\n").maxfile, 100);
+        assert_eq!(memory("local:\n  memory:\n    maxfile: 0\n").maxfile, 1);
+        assert_eq!(memory("local:\n  memory:\n    maxfile: -7\n").maxfile, 1);
+        // Malformed fields keep the default and do not disturb each other.
+        assert_eq!(memory("local:\n  memory:\n    valid: maybe\n    maxfile: many\n"), MemoryConfig::default());
+        assert_eq!(memory("local:\n  memory:\n    maxfile: 1e999\n"), MemoryConfig::default());
+        assert_eq!(memory("local:\n  memory:\n    valid: false\n    maxfile: 9\n").maxfile, 9);
+        assert_eq!(memory("local:\n  memory:\n    valid: true\n    maxfile: soon\n"), MemoryConfig { valid: true, maxfile: 5 });
+        // Flow mappings, and the top-level convenience spelling which local.memory overrides.
+        assert_eq!(memory("local: {memory: {valid: true, maxfile: 12}}"), MemoryConfig { valid: true, maxfile: 12 });
+        assert_eq!(memory("local:\n  memory: {valid: yes, maxfile: 3}\n"), MemoryConfig { valid: true, maxfile: 3 });
+        assert_eq!(
+            memory("memory: {valid: true, maxfile: 20}\nlocal:\n  memory: {maxfile: 8}\n"),
+            MemoryConfig { valid: true, maxfile: 8 }
+        );
+        // The scalar shorthand the user may write: `memory: true` switches recording on with the
+        // default maxfile (and `memory: false` off); top-level and local both accept it.
+        assert_eq!(memory("local:\n  memory: true\n"), MemoryConfig { valid: true, maxfile: 5 });
+        assert_eq!(memory("local:\n  memory: false\n"), MemoryConfig { valid: false, maxfile: 5 });
+        assert_eq!(memory("memory: true\n"), MemoryConfig { valid: true, maxfile: 5 });
+        assert_eq!(memory("memory: true\nlocal:\n  memory: false\n"), MemoryConfig { valid: false, maxfile: 5 });
+        assert_eq!(memory("local:\n  memory: [a, b]\n"), MemoryConfig::default());
     }
 
     #[test]
@@ -3605,7 +4443,7 @@ history:
         let formats = parse_settings(&text);
         assert_eq!(
             formats.filespace,
-            Filespace { dock: Dock::Right, hide_after_ms: 5000, margin: RowMargin { top: 1, right: 0, bottom: 1, left: 0 } }
+            shared_margin(Dock::Right, 5000, RowMargin { top: 1, right: 0, bottom: 1, left: 0 })
         );
         assert_eq!(formats.favourite, RowFormat::Lines { name: "{fne}".to_string(), dir: "[{dir}]".to_string() });
         assert_eq!(formats.history, RowFormat::Lines { name: "{fne}".to_string(), dir: "  [{dir}]".to_string() });

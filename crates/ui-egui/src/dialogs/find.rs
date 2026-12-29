@@ -22,6 +22,8 @@ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
     // Ctrl+F (Cmd+F) and Ctrl+H (Cmd+H) work while the dialog is open too: the grid's keyboard
     // handling is off then, so the dialog reads them itself and puts the caret back in "Find
     // what" (the Replace tab for Ctrl+H) — after a click on the sheet or after Enter took it away.
+    // Because the search box was already open, the caret goes to the end of its text (so the
+    // search can be extended); the first Ctrl+F that opens the dialog selects the whole text.
     let shortcut = ui.input_mut(|i| {
         [(Modifiers::COMMAND, Key::F), (Modifiers::COMMAND, Key::H), (Modifiers::COMMAND | Modifiers::SHIFT, Key::H)]
             .into_iter()
@@ -29,9 +31,11 @@ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
             .map(|(_, key)| key != Key::F)
     });
     let mut focus_what = false;
+    let mut caret_at_end = false;
     if let Some(replace) = shortcut {
         d.tab = if replace { "Replace".into() } else { "Find".into() };
         focus_what = true;
+        caret_at_end = true;
     }
     // Find Next (or Enter) leaves the caret in "Find what", so the search can be edited and tried
     // again at once. Kept pending while the "not found" message is up (the message box owns the
@@ -69,9 +73,14 @@ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
             d.values.insert("focused".into(), json!(true));
         }
         if initial || focus_what {
-            // The whole text is selected, so typing or pasting replaces it, as in Excel.
             r.request_focus();
-            select_entire_field(ui.ctx(), r.id, what_chars);
+            if caret_at_end && !initial {
+                // Ctrl+F on the already-open search box: the caret goes to the end of the text.
+                caret_at_end_of_field(ui.ctx(), r.id, what_chars);
+            } else {
+                // First opened: the whole text is selected, so typing or pasting replaces it.
+                select_entire_field(ui.ctx(), r.id, what_chars);
+            }
         }
         if refocus && had_focus {
             d.values.remove("refocus");
@@ -180,6 +189,17 @@ fn select_entire_field(ctx: &egui::Context, id: egui::Id, chars: usize) {
     use egui::text_selection::CCursorRange;
     if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {
         state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(chars))));
+        state.store(ctx, id);
+    }
+}
+
+/// Puts the caret at the end of a text field (`id`) without selecting anything, so typing
+/// continues the existing search text.
+fn caret_at_end_of_field(ctx: &egui::Context, id: egui::Id, chars: usize) {
+    use egui::text::CCursor;
+    use egui::text_selection::CCursorRange;
+    if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {
+        state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(chars))));
         state.store(ctx, id);
     }
 }

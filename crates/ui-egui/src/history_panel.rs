@@ -105,6 +105,7 @@ impl SheetApp {
         let active_sheet = data.get("activeSheet").cloned().unwrap_or(Json::Null);
         let grouping = data.get("grouping").cloned().unwrap_or(Json::Bool(false));
         let steps = data.get("steps").cloned().unwrap_or_else(|| Json::Array(Vec::new()));
+        let archived = self.operation_archive_for_active().len();
         serde_json::json!({
             "open": open,
             "search": self.history_panel.search.clone(),
@@ -115,6 +116,7 @@ impl SheetApp {
             "activeSheet": active_sheet,
             "grouping": grouping,
             "steps": steps,
+            "archived": archived,
         })
     }
 
@@ -449,44 +451,47 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
         .max_size(620.0)
         .frame(egui::Frame::NONE.fill(t.ribbon).inner_margin(egui::Margin::symmetric(10, 8)))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                icons::paint(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 3.0), vec2(15.0, 15.0)), Icon::Clock, t.text_dim);
-                ui.add_space(20.0);
-                ui.label(RichText::new(lang.tr("Operation history")).font(theme::ui_bold(13.0)).color(t.text));
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let tip = lang.tr("Close operation history");
-                    let resp = crate::widgets::icon_button(ui, Icon::Close, t.text_dim, tip, vec2(20.0, 20.0));
-                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
-                    if resp.clicked() {
-                        close = true;
-                    }
-                });
-            });
-            ui.add_space(2.0);
-            // The history search box sits directly under the header row (level with the file
-            // list's "Collapse file list" button, just below it visually).
+            // One header row: title, the history search box, its clear button and the panel close
+            // button. It is level with the file list's "Collapse file list" button, so the search
+            // box sits at the same height as that button.
             let search_hint = lang.tr("Search history");
             let mut clear_search = false;
             ui.horizontal(|ui| {
-                let clear_w = if app.history_panel.search.is_empty() { 0.0 } else { 22.0 };
+                icons::paint(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 3.0), vec2(15.0, 15.0)), Icon::Clock, t.text_dim);
+                ui.add_space(19.0);
+                ui.label(RichText::new(lang.tr("Operation history")).font(theme::ui_bold(13.0)).color(t.text));
+                ui.add_space(4.0);
+                let has_text = !app.history_panel.search.is_empty();
+                // Room kept on the right for the clear button (when there is text) and the panel
+                // close button, including the horizontal item spacing between them; the row must
+                // never overflow the panel or egui widens the panel a little every frame.
+                let gap = ui.spacing().item_spacing.x;
+                let trailing = 20.0 + gap + if has_text { 18.0 + gap } else { 0.0 };
+                let edit_w = (ui.available_width() - trailing).max(20.0);
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut app.history_panel.search)
                         .id_salt("gridcraft_history_search")
                         .hint_text(RichText::new(search_hint).font(theme::ui_font(11.0)).color(t.text_dim))
-                        .desired_width((ui.available_width() - clear_w).max(60.0))
+                        .desired_width(edit_w)
                         .font(theme::ui_font(11.5)),
                 );
                 ui.ctx().accesskit_node_builder(edit.id, |node| node.set_label(search_hint));
                 if edit.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                     clear_search = true;
                 }
-                if !app.history_panel.search.is_empty() {
+                if has_text {
                     let tip = lang.tr("Clear search");
                     let resp = crate::widgets::icon_button(ui, Icon::Close, t.text_dim, tip, vec2(18.0, 18.0));
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
                     if resp.clicked() {
                         clear_search = true;
                     }
+                }
+                let tip = lang.tr("Close operation history");
+                let resp = crate::widgets::icon_button(ui, Icon::Close, t.text_dim, tip, vec2(20.0, 20.0));
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+                if resp.clicked() {
+                    close = true;
                 }
             });
             if clear_search {
@@ -506,6 +511,9 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             // slice such as {CellText[0:7]} can be searched too).
             struct Prepared {
                 index: u64,
+                /// An earlier-session record from memory.yaml: view-only, drawn dimmed below the
+                /// live steps.
+                archived: bool,
                 is_current: bool,
                 is_redo: bool,
                 badge: String,
@@ -560,9 +568,47 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 let haystack = format!("{accessible} {label} {data_text}").to_lowercase();
                 prepared.push(Prepared {
                     index,
+                    archived: false,
                     is_current,
                     is_redo,
                     badge: badge.to_string(),
+                    header: header_line,
+                    lines,
+                    accessible,
+                    tooltip,
+                    haystack,
+                });
+            }
+            // The active file's earlier-session records (memory.yaml `operations`) follow the
+            // live steps, newest first, as view-only rows.
+            let archive = app.operation_archive_for_active();
+            let archive_count = archive.len();
+            for (i, step) in archive.iter().enumerate() {
+                let label = step.get("label").and_then(Json::as_str).unwrap_or("");
+                let ops: Vec<Json> = step.get("ops").and_then(Json::as_array).cloned().unwrap_or_default();
+                let all_lines = op_lines(app, &t, &ops, dark);
+                let mut lines: Vec<Line> = all_lines.iter().take(MAX_LINES).cloned().collect();
+                let hidden = all_lines.len().saturating_sub(lines.len());
+                if hidden > 0 {
+                    let more = lang.tr_fill("+ {n} more", &[("n", &hidden.to_string())]);
+                    lines.push(vec![seg(more, t.text_dim, 11.0, false)]);
+                }
+                let header_line: Line = vec![
+                    seg(lang.tr("Recorded"), t.text_dim, 10.5, true),
+                    seg("  ", t.text_dim, 10.5, false),
+                    seg(lang.tr(label), t.text_dim, 10.5, false),
+                ];
+                let header_text = line_text(&header_line);
+                let accessible = accessible_text(&header_text, &lines, "");
+                let tooltip = lang.tr("Saved operation record (view only)").to_string();
+                let data_text = serde_json::to_string(&ops).unwrap_or_default();
+                let haystack = format!("{accessible} {label} {data_text}").to_lowercase();
+                prepared.push(Prepared {
+                    index: i as u64,
+                    archived: true,
+                    is_current: false,
+                    is_redo: false,
+                    badge: String::new(),
                     header: header_line,
                     lines,
                     accessible,
@@ -579,7 +625,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             } else {
                 lang.tr_fill(
                     "Matched {matched} of {total} steps",
-                    &[("matched", &visible.len().to_string()), ("total", &steps.len().to_string())],
+                    &[("matched", &visible.len().to_string()), ("total", &(steps.len() + archive_count).to_string())],
                 )
             };
             ui.horizontal(|ui| {
@@ -591,7 +637,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 });
             });
             ui.add_space(4.0);
-            if total == 0 {
+            if total == 0 && archive_count == 0 {
                 ui.add_space(4.0);
                 ui.add(
                     egui::Label::new(RichText::new(lang.tr("No operations yet")).font(theme::ui_font(11.5)).color(t.text_dim)).wrap(),
@@ -608,11 +654,21 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             let mut row_ids: Vec<egui::Id> = Vec::new();
             let mut focused_at: Option<usize> = None;
             let reveal_current = app.history_panel.reveal_current;
+            let mut archive_heading_drawn = false;
             egui::ScrollArea::vertical().id_salt("gridcraft_history_panel_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 let avail = ui.available_width().max(80.0);
                 for p in &visible {
-                    let id = ui.make_persistent_id(("gridcraft_history_row", p.index));
-                    row_ids.push(id);
+                    if p.archived && !archive_heading_drawn {
+                        archive_heading_drawn = true;
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(lang.tr("Earlier records")).font(theme::ui_bold(10.5)).color(t.text_dim));
+                        ui.add_space(2.0);
+                    }
+                    let id = if p.archived {
+                        ui.make_persistent_id(("gridcraft_history_archived_row", p.index))
+                    } else {
+                        ui.make_persistent_id(("gridcraft_history_row", p.index))
+                    };
                     let clicked = history_row(
                         ui,
                         avail,
@@ -626,12 +682,16 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                         id,
                         dark,
                         reveal_current && p.is_current,
+                        p.archived,
                     );
-                    if ui.memory(|m| m.has_focus(id)) {
-                        focused_at = Some(row_ids.len() - 1);
-                    }
-                    if clicked {
-                        jump = Some(p.index);
+                    if !p.archived {
+                        row_ids.push(id);
+                        if ui.memory(|m| m.has_focus(id)) {
+                            focused_at = Some(row_ids.len() - 1);
+                        }
+                        if clicked {
+                            jump = Some(p.index);
+                        }
                     }
                 }
             });
@@ -681,10 +741,11 @@ fn history_row(
     id: egui::Id,
     dark: bool,
     reveal: bool,
+    archived: bool,
 ) -> bool {
     let t = Tokens::get(ui.ctx());
     let text_w = (width - PAD_X * 2.0 - 4.0).max(24.0);
-    let fade = if redo { 0.55 } else { 1.0 };
+    let fade = if redo { 0.55 } else if archived { 0.74 } else { 1.0 };
     // The state badge sits on the right of the header line; reserve room for it so wrapped
     // header text never runs under it.
     let badge_w = if badge.is_empty() {
@@ -702,7 +763,7 @@ fn history_row(
     }
     let height = PAD_Y * 2.0 + header_h + jobs.iter().skip(1).map(|g| LINE_GAP + g.size().y).sum::<f32>();
     let (rect, _) = ui.allocate_exact_size(vec2(width, height.max(24.0)), Sense::hover());
-    let resp = ui.interact(rect, id, Sense::click());
+    let resp = ui.interact(rect, id, if archived { Sense::hover() } else { Sense::click() });
     if reveal {
         // After a jump the history list scrolls the current row back into view ("visible focus").
         resp.scroll_to_me(None);
@@ -712,7 +773,7 @@ fn history_row(
     // steps are dimmed; hover/focus paints the hover tint.
     let bg = if current {
         t.accent.gamma_multiply(if dark { 0.30 } else { 0.16 })
-    } else if hot {
+    } else if hot && !archived {
         t.hover
     } else {
         Color32::TRANSPARENT
@@ -723,9 +784,9 @@ fn history_row(
     if current {
         ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(2.5, rect.height())), 0.0, t.accent);
     }
-    if resp.has_focus() {
+    if resp.has_focus() && !archived {
         ui.painter().rect_stroke(rect.shrink(0.5), 4.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
-    } else if resp.hovered() && !current {
+    } else if resp.hovered() && !current && !archived {
         ui.painter().rect_stroke(rect.shrink(0.5), 4.0, Stroke::new(1.0, t.ribbon_border), StrokeKind::Inside);
     }
     // Draw the galleys. Redo rows were laid out faded so they read as "not applied (yet)".
@@ -748,12 +809,16 @@ fn history_row(
         ui.painter().rect_filled(badge_rect, 3.0, t.accent.gamma_multiply(if current { 0.18 } else { 0.10 }));
         ui.painter().galley(pos2(badge_rect.left() + 4.0, badge_rect.top() + 1.0), galley, badge_color);
     }
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, accessible));
+    if archived {
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, accessible));
+    } else {
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, accessible));
+    }
     let resp = resp.on_hover_text(tooltip);
-    if resp.hovered() {
+    if resp.hovered() && !archived {
         ui.ctx().set_cursor_icon(if current { CursorIcon::Default } else { CursorIcon::PointingHand });
     }
-    resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)))
+    !archived && (resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))))
 }
 
 /// The tall, narrow history button drawn to the right of the open files: a clock icon and the

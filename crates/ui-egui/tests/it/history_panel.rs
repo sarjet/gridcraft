@@ -329,11 +329,14 @@ fn the_history_search_box_sits_under_the_header_and_filters_steps() {
     h.state_mut().run("ui.history.toggle", serde_json::json!({"open": true})).unwrap();
     h.run_steps(3);
 
-    // The search box is labelled "Search history" and sits under the header row, level with
-    // the file list's "Collapse file list" button.
-    let files = h.get_by_label("Files").rect();
+    // The search box is labelled "Search history" and is in the panel's header row, the same
+    // height as the file list's "Collapse file list" button.
+    let collapse = h.get_by_role_and_label(Role::Button, "Collapse file list").rect();
     let search = h.get_by_label("Search history").rect();
-    assert!(search.top() >= files.bottom() - 2.0, "the search box is under the header row: {search:?} vs {files:?}");
+    assert!(
+        (search.center().y - collapse.center().y).abs() <= 6.0,
+        "the search box is on the same row as the Collapse file list button: {search:?} vs {collapse:?}"
+    );
 
     // Filtering hides steps whose text does not contain the query; the count says how many match.
     let r = h.state_mut().run("ui.history.search", serde_json::json!({"query": "A:B"})).unwrap();

@@ -707,6 +707,9 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Clear search" => "清除搜索",
         "No matching operations" => "没有匹配的操作记录",
         "Matched {matched} of {total} steps" => "匹配 {matched} / 共 {total} 步",
+        "Earlier records" => "以往记录",
+        "Recorded" => "已记录",
+        "Saved operation record (view only)" => "已保存的操作记录（仅查看）",
         // Operation history templates (display.history) and style/colour values.
         "Format [{style}]: {A} -> {B}" => "格式[{style}]: {A} -> {B}",
         "{src}: ✔️Foreground Color {A} -> {B}" => "{src}: ✔️前景颜色{A} -> {B}",

@@ -120,11 +120,31 @@ fn ctrl_f_refocuses_find_what_after_the_focus_moved_elsewhere() {
     h.run_steps(2);
     assert!(!h.ctx.text_edit_focused(), "the Find box has lost the focus");
     // Ctrl+F again puts the caret back in "Find what"; the dialog is still the one Find dialog,
-    // and its text is selected, so typing replaces it.
+    // and because the search box was already open the caret goes to the end: typing extends the
+    // search text instead of replacing it.
     press_ctrl(&mut h, Key::F);
     type_text(&mut h, "grape");
-    assert_eq!(what(&h), Some(json!("grape")), "Ctrl+F while the dialog is open refocuses Find what");
+    assert_eq!(what(&h), Some(json!("applegrape")), "Ctrl+F on the already-open search box puts the caret at the end");
     assert_eq!(h.state().dialog.as_ref().map(|d| d.name.as_str()), Some("find"));
+}
+
+#[test]
+fn ctrl_f_while_the_dialog_is_open_extends_the_search_text_without_reselecting() {
+    let mut h = harness();
+    set_cells(&mut h, "A1:A3", json!([["apple"], [""], ["apple"]]), "A1");
+    // The first Ctrl+F opens the dialog with the current cell text selected: typing replaces it.
+    press_ctrl(&mut h, Key::F);
+    assert_eq!(what(&h), Some(json!("apple")));
+    type_text(&mut h, "z");
+    assert_eq!(what(&h), Some(json!("z")), "the first Ctrl+F selects the whole prefilled text");
+    // The search box is now open: Ctrl+F moves the caret to the end, so typing appends.
+    press_ctrl(&mut h, Key::F);
+    type_text(&mut h, "zz");
+    assert_eq!(what(&h), Some(json!("zzz")), "Ctrl+F while the search box is already open appends at the end");
+    // A second Ctrl+F straight afterwards also appends at the end of the longer text.
+    press_ctrl(&mut h, Key::F);
+    type_text(&mut h, "a");
+    assert_eq!(what(&h), Some(json!("zzza")));
 }
 
 #[test]

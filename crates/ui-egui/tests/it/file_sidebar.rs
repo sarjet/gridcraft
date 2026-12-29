@@ -746,47 +746,98 @@ fn switching_between_open_files_restores_sheet_selection_and_scroll() {
 }
 
 #[test]
-fn file_list_collapses_to_a_small_button_and_keeps_the_status_preview() {
+fn file_list_collapses_to_open_files_and_history_button_and_keeps_the_status_preview() {
     let dir = temp_dir("collapse");
     let alpha = dir.join("alpha.xlsx");
+    let beta = dir.join("beta.xlsx");
+    let gamma = dir.join("gamma.xlsx");
     write_book(&alpha);
+    write_book(&beta);
+    write_book(&gamma);
     let alpha_label = label(&alpha);
+    // One file in file History and a different pinned Favourite: both lists must hide when the
+    // bar folds, while the open-files area and the operation history panel stay.
+    std::fs::write(
+        dir.join("memory.yaml"),
+        file_memory::render_memory(&Memory {
+            history: vec![beta.to_string_lossy().into_owned()],
+            favourite: vec![gamma.to_string_lossy().into_owned()],
+            ..Memory::default()
+        }),
+    )
+    .unwrap();
     let mut h = attached_harness(&dir);
     h.state_mut().open_path(alpha.to_str().unwrap());
     h.run_steps(4);
-    let wide = h.state().grid.cells_rect.expect("sheet before collapse");
+    h.state_mut().run("ui.history.toggle", serde_json::json!({"open": true})).unwrap();
+    h.run_steps(3);
+    let wide = h.state().grid.rect.expect("sheet before collapse");
+    let pane_before = h.get_by_label("Open files").rect();
+    let search_before = h.get_by_label("Search history").rect();
+    h.get_by_role_and_label(Role::Button, &alpha_label);
+    h.get_by_label("History");
+    h.get_by_label("Favourite");
+    h.get_by_role_and_label(Role::Button, &label(&beta));
+    h.get_by_role_and_label(Role::Button, &label(&gamma));
 
-    let collapse_button = h.get_by_role_and_label(Role::Button, "Collapse file list");
-    let button_rect = collapse_button.rect();
+    let button_rect = h.get_by_role_and_label(Role::Button, "Collapse file list").rect();
     assert!(button_rect.width() <= 24.0 && button_rect.height() <= 24.0, "the collapse control is a small button: {button_rect:?}");
     h.get_by_role_and_label(Role::Button, "Collapse file list").click();
     h.run_steps(4);
     assert!(h.state().file_list.collapsed());
-    assert!(h.query_by_label("Open files").is_none(), "the open list folds away");
-    assert!(h.query_by_role_and_label(Role::Button, &alpha_label).is_none(), "its rows fold away");
-    let expand_button = h.get_by_role_and_label(Role::Button, "Expand file list");
-    let expand_rect = expand_button.rect();
-    assert!(expand_rect.width() <= 24.0 && expand_rect.height() <= 24.0, "the expander is a small button: {expand_rect:?}");
-    let narrow = h.state().grid.cells_rect.expect("sheet after collapse");
-    assert!(narrow.left() < wide.left() - 100.0, "collapsing gives the sheet the freed width: {narrow:?} vs {wide:?}");
-    assert_eq!(h.state().file_list.hint_name(), Some("alpha.xlsx"), "Ready keeps previewing the active file");
-    h.get_by_label("alpha.xlsx");
-    h.get_by_label(&format!("  [{}]", dir.display()));
-
-    h.get_by_role_and_label(Role::Button, "Expand file list").click();
-    h.run_steps(4);
-    assert!(!h.state().file_list.collapsed());
+    // Compact: the open-files area, its rows and the operation history button/panel stay.
+    let open_rect = h.get_by_label("Open files").rect();
+    assert!((open_rect.left() - pane_before.left()).abs() < 2.0, "the open-files area stays where it was: {open_rect:?} vs {pane_before:?}");
     h.get_by_role_and_label(Role::Button, &alpha_label);
-    h.get_by_label("Open files");
+    h.get_by_role_and_label(Role::Button, "Operation history");
+    let search_now = h.get_by_label("Search history").rect();
+    assert!(
+        (search_now.center().y - search_before.center().y).abs() < 2.0,
+        "the operation history panel stays visible: {search_now:?} vs {search_before:?}"
+    );
+    // Folded: the file History and Favourite lists (headings and rows) are hidden.
+    assert!(h.query_by_label("History").is_none(), "the file history list is hidden while folded");
+    assert!(h.query_by_label("Favourite").is_none(), "the favourite list is hidden while folded");
+    assert!(h.query_by_role_and_label(Role::Button, &label(&beta)).is_none(), "history rows are hidden");
+    assert!(h.query_by_role_and_label(Role::Button, &label(&gamma)).is_none(), "favourite rows are hidden");
+    // The compact pane keeps its width: the sheet does not gain the pane's space.
+    let narrow = h.state().grid.rect.expect("sheet after collapse");
+    assert!((narrow.left() - wide.left()).abs() < 1.0, "the compact pane keeps its width: {narrow:?} vs {wide:?}");
+    let expand_rect = h.get_by_role_and_label(Role::Button, "Expand file list").rect();
+    assert!(expand_rect.width() <= 24.0 && expand_rect.height() <= 24.0, "the expander is a small button: {expand_rect:?}");
+    assert_eq!(h.state().file_list.hint_name(), Some("alpha.xlsx"), "Ready keeps previewing the active file");
+    let expected_dir = format!("  [{}]", dir.display());
+    assert_eq!(h.state().file_list.hint_dir(), Some(expected_dir.as_str()), "the status preview keeps the directory");
 
+    // A manual fold stays while the pointer rests in the compact pane.
+    h.input_mut().events.push(Event::PointerMoved(open_rect.center()));
+    h.run_steps(3);
+    assert!(h.state().file_list.collapsed(), "a manual collapse stays while the pointer is in the compact pane");
+    // Leaving and coming back into the file area opens it fully again.
+    let cells = h.state().grid.cells_rect.expect("the sheet is drawn");
+    h.input_mut().events.push(Event::PointerMoved(cells.center()));
+    h.run_steps(2);
+    h.input_mut().events.push(Event::PointerMoved(open_rect.center()));
+    h.run_steps(3);
+    assert!(!h.state().file_list.collapsed(), "coming back into the file area opens the pane");
+    h.get_by_role_and_label(Role::Button, &alpha_label);
+    h.get_by_role_and_label(Role::Button, &label(&beta));
+    h.get_by_role_and_label(Role::Button, &label(&gamma));
+    h.get_by_label("History");
+    h.get_by_label("Favourite");
+
+    // The commands fold and open the same compact form.
     let collapsed = h.state_mut().run("ui.fileList.toggle", serde_json::json!({})).unwrap();
     assert_eq!(collapsed["collapsed"], true);
     h.run_steps(3);
     h.get_by_role_and_label(Role::Button, "Expand file list");
+    h.get_by_role_and_label(Role::Button, "Operation history");
+    assert!(h.query_by_label("Favourite").is_none());
     let opened = h.state_mut().run("ui.fileList.toggle", serde_json::json!({"collapsed": false})).unwrap();
     assert_eq!(opened["collapsed"], false);
     h.run_steps(3);
     h.get_by_role_and_label(Role::Button, &alpha_label);
+    h.get_by_role_and_label(Role::Button, &label(&gamma));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -858,13 +909,94 @@ fn file_list_commands_cover_open_close_forget_and_inspect() {
 }
 
 #[test]
+fn display_space_margins_space_each_file_list_row() {
+    let dir = temp_dir("space-margins");
+    let alpha = dir.join("alpha.xlsx");
+    let beta = dir.join("beta.xlsx");
+    let gamma = dir.join("gamma.xlsx");
+    write_book(&alpha);
+    write_book(&beta);
+    write_book(&gamma);
+    std::fs::write(
+        dir.join("memory.yaml"),
+        file_memory::render_memory(&Memory {
+            history: vec![beta.to_string_lossy().into_owned()],
+            favourite: vec![gamma.to_string_lossy().into_owned()],
+            ..Memory::default()
+        }),
+    )
+    .unwrap();
+    // Baseline: the default space margins (all zero).
+    let mut h = attached_harness(&dir);
+    h.state_mut().open_path(alpha.to_str().unwrap());
+    h.run_steps(4);
+    let open_label = h.state().file_open_entries()[0].label.clone();
+    let history_label = h.state().file_history_entries()[0].label.clone();
+    let fav_label = h.state().file_favourite_entries()[0].label.clone();
+    let open0 = h.get_by_role_and_label(Role::Button, &open_label).rect();
+    let history0 = h.get_by_role_and_label(Role::Button, &history_label).rect();
+    let fav0 = h.get_by_role_and_label(Role::Button, &fav_label).rect();
+    drop(h);
+
+    // `display.space` gives each list its own margin: [top, right, bottom, left].
+    std::fs::write(
+        dir.join("setting.yaml"),
+        "display:\n  space:\n    dock: left\n    hidetime: 0\n    openedfile:\n      margin: [5, 2, 3, 6]\n    history:\n      margin: [7, 4, 9, 10]\n    favourite:\n      margin: [11, 6, 13, 14]\n",
+    )
+    .unwrap();
+    let mut h = attached_harness(&dir);
+    h.state_mut().open_path(alpha.to_str().unwrap());
+    h.run_steps(4);
+    let settings = h.state().file_list_json()["settings"]["filespace"].clone();
+    assert_eq!(settings["openedfile"], serde_json::json!([5, 2, 3, 6]));
+    assert_eq!(settings["history"], serde_json::json!([7, 4, 9, 10]));
+    assert_eq!(settings["favourite"], serde_json::json!([11, 6, 13, 14]));
+    let open1 = h.get_by_role_and_label(Role::Button, &open_label).rect();
+    let history1 = h.get_by_role_and_label(Role::Button, &history_label).rect();
+    let fav1 = h.get_by_role_and_label(Role::Button, &fav_label).rect();
+
+    let near = |a: f32, b: f32, what: &str| assert!((a - b).abs() <= 1.5, "{what}: {a} vs {b}");
+    // Each list is inset horizontally by its own left/right margins.
+    near(open1.left() - open0.left(), 6.0, "open row left margin");
+    near(open1.right() - open0.right(), -2.0, "open row right margin");
+    near(history1.left() - history0.left(), 10.0, "history row left margin");
+    near(history1.right() - history0.right(), -4.0, "history row right margin");
+    near(fav1.left() - fav0.left(), 14.0, "favourite row left margin");
+    near(fav1.right() - fav0.right(), -6.0, "favourite row right margin");
+    // Vertical margins sit outside the painted row (its height is unchanged): the open row starts
+    // 5 lower; the first history row additionally starts after the taller open row + its own 7;
+    // the first favourite row after the taller open row, the taller history row and its own 11.
+    near(open1.height(), open0.height(), "open row height");
+    near(history1.height(), history0.height(), "history row height");
+    near(fav1.height(), fav0.height(), "favourite row height");
+    near(open1.top() - open0.top(), 5.0, "open row top margin");
+    near(history1.top() - history0.top(), 5.0 + 3.0 + 7.0, "history row top after the open row's vertical margins");
+    near(fav1.top() - fav0.top(), 5.0 + 3.0 + (7.0 + 9.0) + 11.0, "favourite row top after the taller rows above it");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn filespace_docks_on_the_right_and_auto_hides_then_opens_at_the_pointer() {
     let dir = temp_dir("filespace");
     let alpha = dir.join("alpha.xlsx");
+    let beta = dir.join("beta.xlsx");
+    let gamma = dir.join("gamma.xlsx");
     write_book(&alpha);
+    write_book(&beta);
+    write_book(&gamma);
     std::fs::write(
         dir.join("setting.yaml"),
         "local:\n  display:\n    filespace:\n      dock: right\n      hidetime: 0.6\n  opened:\n    name: \"{fne}\"\n    dir: \"[{dir}]\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("memory.yaml"),
+        file_memory::render_memory(&Memory {
+            history: vec![beta.to_string_lossy().into_owned()],
+            favourite: vec![gamma.to_string_lossy().into_owned()],
+            ..Memory::default()
+        }),
     )
     .unwrap();
     let mut h = attached_harness(&dir);
@@ -879,6 +1011,8 @@ fn filespace_docks_on_the_right_and_auto_hides_then_opens_at_the_pointer() {
     h.run_steps(4);
     // The file area is on the right of the sheet: its rows sit right of the grid.
     let grid = h.state().grid.rect.expect("the sheet is drawn");
+    let beta_label = h.state().file_history_entries()[0].label.clone();
+    let gamma_label = h.state().file_favourite_entries()[0].label.clone();
     // This setting.yaml gives `opened` its own `dir: \"[{dir}]\"` template (no leading spaces).
     let row = h.get_by_role_and_label(Role::Button, &h.state().file_open_entries()[0].label.clone()).rect();
     assert!(row.left() >= grid.right() - 1.0, "the list is docked on the right: row {row:?}, grid {grid:?}");
@@ -889,12 +1023,24 @@ fn filespace_docks_on_the_right_and_auto_hides_then_opens_at_the_pointer() {
     h.run_steps(3);
     assert!(h.state().file_list.collapsed(), "the pane auto-hides after hidetime without the pointer in it");
     let expand = h.get_by_role_and_label(Role::Button, "Expand file list").rect();
-    assert!(expand.left() > grid.right() - 40.0, "the folded strip is at the right edge too: {expand:?}");
+    assert!(expand.left() > grid.right() - 40.0, "the folded pane is at the right edge too: {expand:?}");
+    // Auto-hide folds to the compact form: open files and the history button stay, the file
+    // History and Favourite lists hide.
+    let open_row = h.get_by_role_and_label(Role::Button, &h.state().file_open_entries()[0].label.clone()).rect();
+    h.get_by_label("Open files");
+    h.get_by_role_and_label(Role::Button, "Operation history");
+    assert!(h.query_by_label("History").is_none(), "the file history list hides on auto-fold");
+    assert!(h.query_by_label("Favourite").is_none(), "the favourite list hides on auto-fold");
+    assert!(h.query_by_role_and_label(Role::Button, &beta_label).is_none(), "history/favourite rows hide on auto-fold");
 
-    // Moving the pointer into the file area opens it again.
-    h.input_mut().events.push(Event::PointerMoved(expand.center()));
+    // Moving the pointer into the file area (the open-files row) opens it again.
+    h.input_mut().events.push(Event::PointerMoved(open_row.center()));
     h.run_steps(3);
     assert!(!h.state().file_list.collapsed(), "moving the pointer into the file area opens the pane");
+    h.get_by_label("History");
+    h.get_by_label("Favourite");
+    h.get_by_role_and_label(Role::Button, &beta_label);
+    h.get_by_role_and_label(Role::Button, &gamma_label);
     // The rows use the configured `dir: \"[{dir}]\"` template (no leading spaces), not the default.
     h.get_by_role_and_label(Role::Button, &h.state().file_open_entries()[0].label.clone());
 
@@ -1323,6 +1469,7 @@ fn editing_memory_yaml_reloads_history_favourites_and_the_remembered_width() {
         history: vec![beta.to_string_lossy().into_owned(), old.to_string_lossy().into_owned()],
         favourite: vec![alpha.to_string_lossy().into_owned()],
         filespace_width: Some(460),
+        ..Memory::default()
     });
     std::fs::write(dir.join("memory.yaml"), &written).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(500));
