@@ -90,10 +90,10 @@ connection; nothing sent after it runs. Blank lines are skipped.
 | `ui.fileList.favourite` (via `engine.execute`) | `{path}` | Star a file: append it to the end of `memory.yaml`'s `favourite` list (nothing is added when the path is already there under any spelling) and save → `ui.fileList` |
 | `ui.fileList.unfavourite` (via `engine.execute`) | `{path}` | Unstar a file: remove every favourite entry for that path and save `memory.yaml` → `ui.fileList` |
 | `ui.fileList.toggle` (via `engine.execute`) | `{collapsed?: bool}` | Fold the left file list into its small expander strip, or open it again (toggles without `collapsed`) → `ui.fileList` |
-| `ui.fileList.reloadConfig` (via `engine.execute`) | `{}` | Read `setting.yaml` again now (templates, `filespace.margin`, `favourite.list`/`fontcolor`/`backcolor`, `local.path`, `reload-hint`, dock/hidetime) and make the next frame read `memory.yaml` too → `ui.fileList`. Without it the same poll runs every 400 ms while the file list is attached, folded or not. |
-| `ui.history` (via `engine.execute`) | `{}` | The active workbook's operation history: `{open, doc, title, position, total, activeSheet, grouping, steps: [{index, label, state: done\|current\|redo, ops: [...]}]}`. `steps` is chronological, newest last; `index: 0` is the initial state and `index: i` is the state after step `i`; `state` is `current` for the step at `position`, `done` before it and `redo` after it. `ops` describes what the step changed: `{op: "cell", sheet, cell, before: {kind, text}, after: {kind, text}}` (`kind`: `empty`, `text`, `number`, `bool`, `error`, `formula`, `python`), `{op: "format", sheet, range, count}`, `{op: "clear", sheet, range}`, `{op: "paste", sheet, range, fromSheet?, fromRange?, cut, count?}`, `{op: "copy"\|"cut", sheet, range}`, `{op: "deleteRows"\|"deleteColumns"\|"insertRows"\|"insertColumns", sheet, range}` (whole rows `"1:1"`, whole columns `"A:B"`), `{op: "addSheet"\|"deleteSheet", sheet}` and `{op: "renameSheet", from, to}`. The engine query of the same data is `history.steps` (`{}` → `{position, total, grouping, activeSheet, steps}`). |
+| `ui.fileList.reloadConfig` (via `engine.execute`) | `{}` | Read `setting.yaml` again now (templates, `display.filespace.margin`, `favourite.list`/`fontcolor`/`backcolor`, `local.path`, `reload-hint`, `display.history` templates, dock/hidetime) and make the next frame read `memory.yaml` too → `ui.fileList`. Without it the same poll runs every 400 ms while the file list is attached, folded or not. |
+| `ui.history` (via `engine.execute`) | `{}` | The active workbook's operation history: `{open, doc, title, position, total, activeSheet, grouping, steps: [{index, label, state: done\|current\|redo, ops: [...]}]}`. `steps` is chronological, newest last; `index: 0` is the initial state and `index: i` is the state after step `i`; `state` is `current` for the step at `position`, `done` before it and `redo` after it. `ops` describes what the step changed, in the shape the `display.history` templates read: `item` names the template (`modify`, `format`, `forecolor`, `backcolor`, `clear`, `copy`, `cut`, `paste`, `delete`, `insert`, `add`, `rename`); `op` is the detail kind (`cell`, `format`, `forecolor`, `backcolor`, `clear`, `copy`, `cut`, `paste`, `deleteRows`/`deleteColumns`, `insertRows`/`insertColumns`, `addSheet`/`deleteSheet`, `renameSheet`); `src`/`dst` are cell or range references (sheet-qualified when not the active sheet: `Sheet2!A1`, `'My Sheet'!A1:B2`; whole rows `1:1`, whole columns `A:B`); `A`/`B` are the old/new display (values for `modify`, style values for `format`, `#RRGGBB` or `null` for `forecolor`/`backcolor`); `format` ops add `style` (`Font Size`, `Font`, `Bold`, `Italic`, `Underline`, `Strikethrough`, `Font Position`, `Number Format`, `Horizontal Alignment`, `Vertical Alignment`, `Wrap Text`, `Shrink to Fit`, `Indent`, `Text Rotation`, `Fill Pattern`, `Border Left`…`Diagonal Up`, `Border … Color`); `modify` keeps `cell`, `before`/`after` (`{kind, text[, result]}`); `paste` keeps `range`, `fromSheet`, `fromRange`, `cut`, `count`; a paste from the clipboard is preceded by a `copy` or `cut` op for its source; `delete`/`insert` keep `range`, `count`; `rename` keeps `from`/`to`. `forecolor`/`backcolor`/`format` group the changed cells with the same old/new into their bounding range with `count`. The engine query of the same data is `history.steps` (`{}` → `{position, total, grouping, activeSheet, steps}`). |
 | `ui.history.toggle` (via `engine.execute`) | `{open?: bool}` | Open or close the operation history panel (toggles without `open`); the tall vertical button beside the open files opens it next to the file list, on the sheet side → `ui.history` |
-| `ui.history.go` (via `engine.execute`) | `{step: 0..total}` | Restore the active workbook to the state after step `step` (`0` is the initial state), undoing or redoing as many steps as needed, like clicking that row in the panel; a dirty cell draft is committed first → `ui.history`. The engine-level commands `edit.undo`/`edit.redo` take `{steps}`. |
+| `ui.history.go` (via `engine.execute`) | `{step: 0..total}` | Restore the active workbook to the state after step `step` (`0` is the initial state), undoing or redoing as many steps as needed, like clicking that row in the panel; a dirty cell draft is committed first. The step's cells are then selected and scrolled into view — the paste destination, or the bounding range of the changed cells/ranges (a new or renamed sheet is activated); the initial state brings the restored selection into view — and the history panel scrolls to the current row → `ui.history` plus `focus: {sheet, range}\|null`. The engine-level commands `edit.undo`/`edit.redo` take `{steps}`. |
 | `view.setTabStripRatio` | `{ratio: number}` | Set the share of the active workbook's bottom bar reserved for worksheet tabs and New sheet. A finite ratio is clamped like the splitter drag. The setter requires a rendered splitter. It clamps once after layout of the same window and workbook, then repaints. The selection and editor stay in place. After repaint, read `ui.inspect.tabStripRatio` for the actual share, including the default layout, or `null` when there is no rendered splitter. |
 | `ui.screenshot` | `{path?}` | PNG of the window (base64 when no path). Animations are settled first: the picture shows the final state. On the native app it works while hidden or occluded when the platform still reports the current content size (the request asks for a hidden paint); a minimized window has no capturable size, so its request stays queued until the window is restored and otherwise reports the 8 s timeout. In a **hidden browser tab** the web runner does not implement that paint request, so the capture waits until the tab is shown again or reports the 8 s timeout. Up to 4 outstanding requests; retained images are limited to 128 MiB each and 256 MiB in total (each request reserves the largest image the ±1-pixel rounding rule can retain), one capture's transient encoding working set to 256 MiB, a base64 reply to 64 MiB, and retained images plus one capture's encoding working set to 512 MiB; a request that would exceed a budget is refused without evicting earlier ones. See [Screenshot budgets](#screenshot-budgets). A resize/DPI/zoom/visibility/occlusion change during capture is retried within the bounded retry budget or reported instead of saving stale pixels; the identity intentionally includes zoom and occlusion even though the expected physical size may be unchanged, so a capture never crosses layout generations. Every reply — success, refusal or timeout — carries the request `token` as `request` |
 | `ui.set` | `{dark?, formulaBar?, ribbonCollapsed?, animations?}` | UI preferences (`formulaBar` runs `view.formulaBar`) |
@@ -171,11 +171,13 @@ starts or stops the auto-hide, and a `filespace.width` edited into `memory.yaml`
 shows two spaces before the bracket in the row and in the status bar preview (the row also
 indents it under the name); `dir: "[{dir}]"` shows none. Running config edits are applied also
 while the pane is folded or the File tab is showing (`ui.fileList.reloadConfig` applies them
-immediately). The file-list keys:
+immediately). Display settings live in a top-level `display:` block (the earlier
+`local.display:` block is still read; both merge field by field, `local.display` winning).
+The file-list keys:
 
-- `local.display.filespace.margin: [top, right, bottom, left]` adds spacing around each list
-  item in points (one value applies to all four sides, two are `[vertical, horizontal]`;
-  each 0..200, default all zero).
+- `display.filespace.margin: [top, right, bottom, left]` (under `local.display.filespace` in
+  the earlier layout) adds spacing around each list item in points (one value applies to all
+  four sides, two are `[vertical, horizontal]`; each 0..200, default all zero).
 - `local.favourite.list` pins files in the Favourite section, above the starred
   (`memory.yaml`) ones: entries are `{ file: "<pattern>", fontcolor?, backcolor? }`; the pattern
   may use `{path.<name>}` (from `local.path`) and `{pwd}` (the executable's folder), and `*`/`?`
@@ -183,9 +185,46 @@ immediately). The file-list keys:
   wins, duplicates dropped. `fontcolor`/`backcolor` are `#rrggbb` (or `#rgb`) and colour the row's
   text and background; configured favourites have no unstar button (edit `favourite.list` to
   remove one).
-- `reload-hint: [on_ms, off_ms, count]` (also accepted as `local.reload-hint` or
+- `display.filespace.{dock, hidetime}` and `display.warning-mdi` are read there too.
+- `reload-hint: [on_ms, off_ms, count]` (in `display:`, or top-level / `local.reload-hint` /
   `local.display.reload-hint`; default `[100, 400, 3]`) sets the status bar blink when an open
   workbook was reloaded after another program saved its file.
+- `display.history` formats the operation history rows (see below).
+
+### Operation history templates (`display.history`)
+
+`display.history` is a list of `{item, fmt}` entries; an item without an entry keeps its built-in
+default (translated with the interface language). `item` is one of `modify`, `format`,
+`forecolor`, `backcolor`, `clear`, `copy`, `cut`, `paste`, `delete`, `insert`, `add`, `rename`.
+`fmt` may use `{src}` (source cell/range), `{dst}` (destination cell/range), `{A}`/`{B}` (old/new
+value; for `forecolor`/`backcolor` these are colour squares), `{style}` (the formatting property:
+字号 `Font Size`, 字体 `Font`, 加粗 `Bold`, 倾斜 `Italic`, 下划线 `Underline`, 删除线
+`Strikethrough`, 数字格式 `Number Format`, 对齐, 自动换行, 缩进, 文本旋转, 边框 …), `{count}` and
+`{item}`; padding specs work like the row formats (`{A:^5}`, `{B:<3}`); `{{`/`}}` are literal
+braces and a newline in `fmt` (`\n` in the YAML string) starts a new display line. An unknown
+placeholder stays visible so a typo is easy to spot. Built-in defaults (English; Chinese shown
+by the zh interface):
+
+| item | default `fmt` |
+|---|---|
+| `modify` | `{src}: {A}\n{dst}: {B}` — two lines: old value under `{src}`, new value under `{dst}` (the same cell for a cell edit) |
+| `format` | `Format [{style}]: {A} -> {B}` → `格式[字号]: 18pt -> 19pt`, `格式[字体]: 等线 -> 宋体` |
+| `forecolor` | `{src}: ✔️Foreground Color {A} -> {B}` → `A29: 前景颜色⬜ -> 🟧` |
+| `backcolor` | `{src}: ☑️Background Color {A} -> {B}` → `A29: 背景颜色⬜ -> 🟨` |
+| `clear` | `{src}: Clear` |
+| `copy` / `cut` | `{src}: Copy` / `{src}: Cut` (a paste from the clipboard is emitted after the copy/cut source) |
+| `paste` | `{dst}: Paste` |
+| `delete` / `insert` | `{src}: Delete` / `{src}: Insert` (whole rows `1:1`, whole columns `A:B`, or a sheet name) |
+| `add` / `rename` | `{src}: Add` / `{src} -> {dst}: Rename` |
+
+`forecolor`/`backcolor` cells are shown as the nearest of nine colour squares — red, orange,
+yellow, green, blue, purple, black, white, brown — with automatic/no colour as the white square;
+the actual colour (`#RRGGBB`) and the square's name are in the row's accessible name. A range of
+cells sharing the same change is one op over their bounding range. `format` and the colour items
+are emitted for every cell whose style changed, including cells whose value changed in the same
+step. `ui.fileList.settings.historyFormats` reports the effective `{item, fmt}` list, and
+`settings.filespace`, `settings.reloadHint` and `settings.warningMdi` report the top-level
+`display:` values in effect.
 
 ## Reloading files saved by another program
 
@@ -207,13 +246,14 @@ refuses a dirty workbook unless `force: true`; a read failure or an encrypted fi
 and redo are cleared.
 
 The operation history panel (`ui.history*`) lists the active workbook's undo steps newest first,
-each with the cells, values and ranges it changed: `A1: ■ "abc" → ■ "dddddasdf"` for a value edit
-(orange square for the old value, red for the new one), `A1:B3: ■ copy`, `A1:B3: ■ cut`,
-`D1:E3: ■ paste`, `A1:B3: ■ clear`, `1:1: ■ delete`, `A:B: ■ delete`, and so on (■ stands for a
-coloured square: blue copy, purple cut, green paste, yellow clear, black delete, brown insert,
-grey format). The row of the current state carries a `Latest` badge when nothing is undone (or
-`Current` after undoing); steps after it are dimmed and carry `Redo`. Clicking a row (or
-pressing Enter/Space on it) restores that step; `ui.history.go` does the same from automation.
+each formatted from `display.history` (see above): a value edit is two lines `A29: 文本A` /
+`A29: 修改B` by default; a foreground/background colour change shows the nearest palette squares
+`A29: 前景颜色⬜ -> 🟧` / `A29: 背景颜色⬜ -> 🟨`; font size and font name show as
+`格式[字号]: 18pt -> 19pt` / `格式[字体]: 等线 -> 宋体`; copy/cut/paste, clear, row/column
+delete/insert and sheet operations use their templates. The row of the current state carries a
+`Latest` badge when nothing is undone (or `Current` after undoing); steps after it are dimmed and
+carry `Redo`. Clicking a row (or pressing Enter/Space on it) restores that step and selects and
+scrolls the sheet to the cells it changed; `ui.history.go` does the same from automation.
 
 Use `engine.execute` with `{command: "view.theme", params: {mode: "system"}}`
 to choose the display theme; `mode` accepts `"system"`, `"light"`, or `"dark"`.

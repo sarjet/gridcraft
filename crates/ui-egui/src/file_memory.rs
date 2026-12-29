@@ -3,14 +3,16 @@
 //! `memory.yaml` stores the files opened before, newest first, and `setting.yaml` stores the row
 //! formats: for the files currently open (`local.opened`) and for the history (`local.history`)
 //! each item has a `name` template for its first line and a `dir` template for its second, gray
-//! directory line; `local.display.warning-mdi` turns the open-time warning message box off;
-//! `local.display.filespace` holds the dock side, auto-hide delay and row margin; `local.path`
-//! names folders for the `{path.<name>}` placeholders; `local.favourite.list` lists favourite
-//! files (with optional colours and wildcards) read at startup; and `reload-hint` sets the blink
-//! of the reload notice. Both are small, user-editable YAML files, so they are read here by hand,
-//! leniently and without a YAML dependency: a missing or malformed field falls back to its
-//! default instead of failing the whole file, and hostile input never panics. The earlier
-//! one-line form `opened: "{fne:<10} [{dir}]"` is still read and split into the two lines.
+//! directory line; the top-level `display` mapping (also accepted as `local.display`) holds
+//! `warning-mdi`, which turns the open-time warning message box off; `filespace`, the dock side,
+//! auto-hide delay and row margin; `reload-hint`, the blink of the reload notice; and `history`,
+//! the `{item, fmt}` templates for the operation history panel; `local.path` names folders for
+//! the `{path.<name>}` placeholders; and `local.favourite.list` lists favourite files (with
+//! optional colours and wildcards) read at startup. Both are small, user-editable YAML files, so
+//! they are read here by hand, leniently and without a YAML dependency: a missing or malformed
+//! field falls back to its default instead of failing the whole file, and hostile input never
+//! panics. The earlier one-line form `opened: "{fne:<10} [{dir}]"` is still read and split into
+//! the two lines.
 //!
 //! This module writes nothing to disk. Its filesystem reads are [`path_key`] asking the OS to
 //! canonicalise a path that actually exists and [`favourite_files`] resolving favourite patterns
@@ -32,6 +34,9 @@ pub const MAX_HISTORY: usize = 5;
 
 /// The most favourite files kept by [`remember_favourite`]; older ones beyond it are not added.
 pub const MAX_FAVOURITE: usize = 100;
+
+/// The most `display.history` templates kept; entries for further distinct items are ignored.
+const MAX_HISTORY_FORMATS: usize = 100;
 
 /// The largest padding width a format spec may ask for. A wider spec is treated as malformed (so
 /// its placeholder stays visible) instead of letting a mistyped or hostile template ask the UI to
@@ -202,6 +207,21 @@ pub struct FavouriteFile {
     pub back_color: Option<[u8; 3]>,
 }
 
+/// One `display.history` entry: an operation `item` and the template `fmt` of its history row.
+///
+/// `item` names an operation shown in the operation history panel (`modify`, `format`,
+/// `forecolor`, `backcolor`, `clear`, `copy`, `cut`, `paste`, `delete`, `insert`, `add`,
+/// `rename`); `fmt` is the row template, which may use the `{src}`, `{dst}`, `{A}`, `{B}` and
+/// `{style}` placeholders, padding specs such as `{A:^5}`, and a real newline (written `\n` in
+/// the YAML double-quoted string). An item without an entry uses the interface's built-in default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryFormat {
+    /// The operation this template applies to (`item` in `setting.yaml`), trimmed.
+    pub item: String,
+    /// The row template as written (`fmt` in `setting.yaml`), with YAML escapes decoded.
+    pub fmt: String,
+}
+
 /// Row formats and display settings read from `setting.yaml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Formats {
@@ -212,14 +232,20 @@ pub struct Formats {
     /// The pinned favourite rows (`local.favourite`): the row templates. The files they list
     /// come from `favourite_list` (and, for favourites starred in the app, from `memory.yaml`).
     pub favourite: RowFormat,
-    /// `local.display.warning-mdi`: show the open-time warning message box. `false` skips the
-    /// message box and leaves the warnings to the non-blocking notice in the info bar.
+    /// `display.warning-mdi` (or `local.display.warning-mdi`): show the open-time warning message
+    /// box. `false` skips the message box and leaves the warnings to the non-blocking notice in
+    /// the info bar.
     pub warning_mdi: bool,
-    /// `local.display.filespace`: the list's dock side, auto-hide delay and row margin.
+    /// `display.filespace` (or `local.display.filespace`): the list's dock side, auto-hide delay
+    /// and row margin.
     pub filespace: Filespace,
-    /// `reload-hint` (top level, `local.reload-hint` or `local.display.reload-hint`): the blink
-    /// of the reload notice.
+    /// `reload-hint` (top level, or inside `display`, `local` or `local.display`): the blink of
+    /// the reload notice.
     pub reload_hint: ReloadHint,
+    /// `display.history` (or `local.display.history`): the operation history panel's row
+    /// templates in file order, at most [`MAX_HISTORY_FORMATS`] kept. Empty when nothing is
+    /// configured; an item without a template uses the interface's built-in default.
+    pub history_formats: Vec<HistoryFormat>,
     /// `local.path`: named folders for the `{path.<name>}` placeholders, in file order.
     pub paths: Vec<(String, String)>,
     /// `local.favourite.list`: favourite file patterns and colours, in file order (at most
@@ -236,6 +262,7 @@ impl Default for Formats {
             warning_mdi: true,
             filespace: Filespace::default(),
             reload_hint: ReloadHint::default(),
+            history_formats: Vec::new(),
             paths: Vec::new(),
             favourite_list: Vec::new(),
         }
@@ -270,12 +297,22 @@ enum Node {
 
 /// Parse a user-edited `setting.yaml` leniently.
 ///
-/// Reads the `local:` mapping:
+/// Reads the top-level `display:` mapping and the `local:` mapping (the same display settings are
+/// also accepted under `local.display`):
 ///
 /// ```text
+/// display:
+///   filespace:
+///     dock: right
+///     hidetime: 5
+///     margin: [1, 0, 1, 0]
+///   warning-mdi: false
+///   reload-hint: [1500, 500, 3]
+///   history:
+///     - {item: format, fmt: "格式[{style}]: {A:^5} -> {B:<3}"}
+///     - {item: modify, fmt: "{src}: {A:^5}\n{dst}: {B:<3}"}
+///
 /// local:
-///   display:
-///     warning-mdi: false
 ///   opened:
 ///     name: "{fne}"
 ///     dir:  "  [{dir}]"
@@ -292,20 +329,30 @@ enum Node {
 /// The earlier one-line form (`opened: "{fne:<10} [{dir}]"`) is still accepted and split at
 /// `{dir}`; flow mappings (`local: {opened: {name: ..., dir: ...}}`) are accepted as well.
 ///
-/// Also reads the display settings: `local.display.filespace.margin` (1, 2 or 4 numbers),
-/// `reload-hint` at the top level or under `local` / `local.display` (`[on_ms, off_ms, count]`),
-/// `local.path` (named folders for `{path.<name>}`) and `local.favourite.list` (favourite file
-/// patterns with optional `fontcolor`/`backcolor`).
+/// Display settings merge field by field, each later layer overriding only the fields it names:
+/// defaults < the legacy top-level `reload-hint` < the top-level `display` block <
+/// `local.reload-hint` < `local.display`. A `filespace` key is merged on its own (a top-level
+/// `display.filespace.dock` and a `local.display.filespace.margin` both apply), a `reload-hint`
+/// list replaces only the positions it gives, and a `history` sequence replaces the whole
+/// template list. The settings are `filespace` (`dock`, `hidetime` in seconds, `margin` with 1,
+/// 2 or 4 numbers), `warning-mdi`, `reload-hint` (`[on_ms, off_ms, count]`), `history`
+/// (`{item, fmt}` templates, see [`HistoryFormat`]), `local.path` (named folders for
+/// `{path.<name>}`) and `local.favourite.list` (favourite file patterns with optional
+/// `fontcolor`/`backcolor`).
 pub fn parse_settings(text: &str) -> Formats {
     let text = strip_bom(text);
     let lines: Vec<(usize, &str)> = logical_lines(text).collect();
     let mut pos = 0;
     let root = parse_block_map(&lines, &mut pos, lines.first().map_or(0, |line| line.0));
     let mut formats = Formats::default();
-    // The top-level `reload-hint` is the least specific spelling; the ones inside `local` and
-    // `local.display` override it field by field, whatever their order in the file.
+    // The top-level `reload-hint` is the least specific spelling. The top-level `display` block
+    // overrides it, then `local.reload-hint` and `local.display` override both, field by field,
+    // whatever their order in the file.
     if let Some(hint) = last_entry(&root, "reload-hint") {
         apply_reload_hint(hint, &mut formats.reload_hint);
+    }
+    if let Some(display) = last_entry(&root, "display") {
+        apply_display_map(display, &mut formats);
     }
     if let Some(local) = last_entry(&root, "local").and_then(map_entries) {
         apply_local_map(&local, &mut formats);
@@ -587,7 +634,7 @@ fn parse_flow_sequence_nodes(chars: &[char], start: usize) -> Option<(Vec<Node>,
     Some((items, i))
 }
 
-/// Apply `local.display`, `local.path`, `local.favourite.list`, `local.reload-hint` and the
+/// Apply `local.path`, `local.favourite.list`, `local.reload-hint`, `local.display` and the
 /// `local.opened` / `local.history` / `local.favourite` row formats to `formats`.
 fn apply_local_map(local: &[(String, Node)], formats: &mut Formats) {
     for (key, node) in local {
@@ -615,29 +662,44 @@ fn apply_local_map(local: &[(String, Node)], formats: &mut Formats) {
     // `display` is applied after the rest, so `local.display.reload-hint` keeps overriding
     // `local.reload-hint` even when the display block is written above it.
     for (key, node) in local {
-        if key != "display" {
-            continue;
-        }
-        let Some(entries) = map_entries(node) else { continue };
-        for (key, node) in &entries {
-            match key.as_str() {
-                "warning-mdi" => {
-                    if let Some(value) = scalar_value(node)
-                        && let Some(on) = parse_bool(&value)
-                    {
-                        formats.warning_mdi = on;
-                    }
-                }
-                "filespace" => apply_filespace(node, &mut formats.filespace),
-                "reload-hint" => apply_reload_hint(node, &mut formats.reload_hint),
-                _ => {}
-            }
+        if key == "display" {
+            apply_display_map(node, formats);
         }
     }
 }
 
-/// `local.display.filespace`: `dock: left|right`, `hidetime: <seconds>` (0 = no auto-hide) and
-/// `margin: [...]`. Each key falls back to its default on its own when missing or malformed.
+/// Apply a `display:` mapping (the top-level `display` or `local.display`): `warning-mdi`,
+/// `filespace`, `reload-hint` and `history`. Keys from several display blocks merge field by
+/// field: a later `filespace` or `reload-hint` replaces only the fields it names, while a later
+/// `history` sequence replaces the whole template list. A malformed value changes nothing.
+fn apply_display_map(node: &Node, formats: &mut Formats) {
+    let Some(entries) = map_entries(node) else { return };
+    for (key, node) in &entries {
+        match key.as_str() {
+            "warning-mdi" => {
+                if let Some(value) = scalar_value(node)
+                    && let Some(on) = parse_bool(&value)
+                {
+                    formats.warning_mdi = on;
+                }
+            }
+            "filespace" => apply_filespace(node, &mut formats.filespace),
+            "reload-hint" => apply_reload_hint(node, &mut formats.reload_hint),
+            // A non-sequence `history` is malformed and keeps the earlier templates; an empty
+            // sequence clears them, so the interface falls back to its built-in defaults.
+            "history" => {
+                if let Some(history) = parse_history_formats(node) {
+                    formats.history_formats = history;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `display.filespace` / `local.display.filespace`: `dock: left|right`, `hidetime: <seconds>`
+/// (0 = no auto-hide) and `margin: [...]`. Each key falls back to its default on its own when
+/// missing or malformed.
 fn apply_filespace(node: &Node, filespace: &mut Filespace) {
     let Some(entries) = map_entries(node) else { return };
     for (key, node) in &entries {
@@ -709,6 +771,42 @@ fn apply_reload_hint(node: &Node, hint: &mut ReloadHint) {
     if let Some(count) = values.get(2).and_then(|value| parse_integer(value)) {
         hint.count = count.clamp(i128::from(RELOAD_COUNT.0), i128::from(RELOAD_COUNT.1)) as u32;
     }
+}
+
+/// `display.history`: a sequence of `{item, fmt}` mappings (a block sequence of flow or block
+/// mappings, or a flow sequence). Both `item` and `fmt` must be present and non-empty after
+/// trimming; malformed entries are skipped without losing the valid ones around them. The order
+/// is kept, a repeated `item` replaces its earlier template in place (last wins), and at most
+/// [`MAX_HISTORY_FORMATS`] distinct items are kept; a later template for an item already kept
+/// still replaces it. `None` means the value is not a sequence at all, so earlier templates are
+/// kept; any sequence, even an empty one, is a valid list.
+fn parse_history_formats(node: &Node) -> Option<Vec<HistoryFormat>> {
+    let items = sequence_entries(node)?;
+    let mut out: Vec<HistoryFormat> = Vec::new();
+    for item in &items {
+        let Some(entries) = map_entries(item) else { continue };
+        let mut name: Option<String> = None;
+        let mut fmt: Option<String> = None;
+        for (key, node) in &entries {
+            let Some(value) = scalar_value(node) else { continue };
+            match key.as_str() {
+                "item" => name = Some(value),
+                "fmt" => fmt = Some(value),
+                _ => {}
+            }
+        }
+        let (Some(name), Some(fmt)) = (name, fmt) else { continue };
+        let name = name.trim();
+        if name.is_empty() || fmt.trim().is_empty() {
+            continue;
+        }
+        if let Some(existing) = out.iter_mut().find(|entry| entry.item == name) {
+            existing.fmt = fmt;
+        } else if out.len() < MAX_HISTORY_FORMATS {
+            out.push(HistoryFormat { item: name.to_string(), fmt });
+        }
+    }
+    Some(out)
 }
 
 /// `local.path`: a mapping of placeholder names to folder values. A repeated key replaces the
@@ -803,19 +901,49 @@ fn parse_bool(value: &str) -> Option<bool> {
 
 /// The default `setting.yaml` written when the file does not exist.
 ///
-/// It starts with `local:`, the display settings (including the row margin) and the `name`/`dir`
-/// row formats with the user's sample comments, shows a commented example of
-/// `local.favourite.list` and `local.path`, sets the default top-level `reload-hint`, and ends
-/// with notes about the placeholders. It parses back to [`Formats::default`].
+/// It starts with the top-level `display:` block: the file list's filespace dock, auto-hide
+/// delay and row margin, the open-time warning flag, the reload-notice blink and a commented
+/// `history:` list with the default operation-history template for every item. Then `local:`
+/// has the `name`/`dir` row formats for the open files, the history and the favourites, a
+/// commented `local.path` and `local.favourite.list` example, and notes about the placeholders.
+/// It parses back to [`Formats::default`] (with no history template overrides).
 pub fn default_settings_yaml() -> String {
     const SAMPLE_COMMENT: &str = r#"# diag.xlsx  [c:\abc], {fn}表示文件名,{e}表示拓展名,{fne}表示文件名.ext,{dir}表示文件目录"#;
-    let mut yaml = String::from("local:\n");
-    yaml.push_str("  display:\n");
-    yaml.push_str("    filespace:\n");
-    yaml.push_str("      dock: left # 已打开的文件这个工作区放左边或右边（left | right）\n");
-    yaml.push_str("      hidetime: 0 # 秒；大于 0 时，鼠标离开文件区这么久后自动收起，移到文件区自动展开（0 不自动收起）\n");
-    yaml.push_str("      margin: [0, 0, 0, 0] # 每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值\n");
-    yaml.push_str("    warning-mdi: true # 设为 false 时不显示打开文件时的警告框（警告仍显示在顶部提示条）\n");
+    let mut yaml = String::from("display:\n");
+    yaml.push_str("  filespace:\n");
+    yaml.push_str("    dock: left # 已打开的文件这个工作区放左边或右边（left | right）\n");
+    yaml.push_str("    hidetime: 0 # 秒；大于 0 时，鼠标离开文件区这么久后自动收起，移到文件区自动展开（0 不自动收起）\n");
+    yaml.push_str("    margin: [0, 0, 0, 0] # 每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值\n");
+    yaml.push_str("  warning-mdi: true # 设为 false 时不显示打开文件时的警告框（警告仍显示在顶部提示条）\n");
+    yaml.push_str("  reload-hint: [100, 400, 3] # 重新加载提示的闪烁：[显示毫秒, 隐藏毫秒, 次数]\n");
+    yaml.push_str("  # history: 操作历史面板每一行的显示模板，每项写成 {item: 操作名, fmt: 模板}：\n");
+    yaml.push_str("  #   item 可选 modify、format、forecolor、backcolor、clear、copy、cut、paste、delete、\n");
+    yaml.push_str("  #   insert、add、rename；未配置的 item 使用内置默认模板，重复的 item 以最后一条为准。\n");
+    yaml.push_str("  #   fmt 的占位符：{src} = 来源单元格/区域，{dst} = 目标或结果单元格/区域/工作表名，\n");
+    yaml.push_str("  #   {A} = 旧值（或旧的颜色/样式值），{B} = 新值，{style} = 改变的样式属性名，\n");
+    yaml.push_str("  #   {count} = 涉及的单元格数，{item} = 操作名。\n");
+    yaml.push_str("  #   和行格式一样支持对齐/填充宽度（如 {A:^5}、{B:<3}）；双引号中的 \\n 表示换行，\n");
+    yaml.push_str("  #   可以写任意文字和符号（如 ✔️、☑️）。下面注释掉的是内置默认模板（内置默认会按界面\n");
+    yaml.push_str("  #   语言翻译）；去掉行首的 # 后按所写内容原样显示，可自行改写文字：\n");
+    yaml.push_str("  #   - {item: modify, fmt: \"{src}: {A}\\n{dst}: {B}\"}\n");
+    yaml.push_str("  #   - {item: format, fmt: \"Format [{style}]: {A} -> {B}\"}\n");
+    yaml.push_str("  #   - {item: forecolor, fmt: \"{src}: ✔️Foreground Color {A} -> {B}\"}\n");
+    yaml.push_str("  #   - {item: backcolor, fmt: \"{src}: ☑️Background Color {A} -> {B}\"}\n");
+    yaml.push_str("  #   - {item: clear, fmt: \"{src}: Clear\"}\n");
+    yaml.push_str("  #   - {item: copy, fmt: \"{src}: Copy\"}\n");
+    yaml.push_str("  #   - {item: cut, fmt: \"{src}: Cut\"}\n");
+    yaml.push_str("  #   - {item: paste, fmt: \"{dst}: Paste\"}\n");
+    yaml.push_str("  #   - {item: delete, fmt: \"{src}: Delete\"}\n");
+    yaml.push_str("  #   - {item: insert, fmt: \"{src}: Insert\"}\n");
+    yaml.push_str("  #   - {item: add, fmt: \"{src}: Add\"}\n");
+    yaml.push_str("  #   - {item: rename, fmt: \"{src} -> {dst}: Rename\"}\n");
+    yaml.push_str("\n# The display block above is also accepted under local.display, which overrides it\n");
+    yaml.push_str("# field by field.\n");
+    yaml.push_str("local:\n");
+    yaml.push_str("  # local.path names the folders used by {path.<name>} in favourite list entries:\n");
+    yaml.push_str("  #   path:\n");
+    yaml.push_str("  #     drive1: d:\\drive1\n");
+    yaml.push_str("  #     drive2: d:\\drive2\n");
     yaml.push_str("  opened:\n");
     yaml.push_str("    name: \"");
     yaml.push_str(DEFAULT_NAME_FORMAT);
@@ -832,9 +960,9 @@ pub fn default_settings_yaml() -> String {
     yaml.push_str("    dir:  \"");
     yaml.push_str(DEFAULT_DIR_FORMAT);
     yaml.push_str("\"\n");
-    yaml.push_str("\n# local.favourite formats the pinned favourite rows below History (the same name/dir\n");
-    yaml.push_str("# templates as above). The favourite files themselves are remembered in memory.yaml:\n");
-    yaml.push_str("# star a file under Open files or History to append it there; unstar it to take it back out.\n");
+    yaml.push_str("  # local.favourite formats the pinned favourite rows below History (the same name/dir\n");
+    yaml.push_str("  # templates as above). The favourite files themselves are remembered in memory.yaml:\n");
+    yaml.push_str("  # star a file under Open files or History to append it there; unstar it to take it back out.\n");
     yaml.push_str("  favourite:\n");
     yaml.push_str("    name: \"{fne}\"\n");
     yaml.push_str("    dir:  \"");
@@ -845,21 +973,12 @@ pub fn default_settings_yaml() -> String {
     yaml.push_str("#   list:\n");
     yaml.push_str("#     - { file: \"{path.drive1}\\\\e*.xlsx\", fontcolor: \"#000000\", backcolor: \"#009933\" }\n");
     yaml.push_str("#     - { file: \"{pwd}/e3.xlsx\", backcolor: \"#009933\" }\n");
-    yaml.push_str("# local.path names the folders used by {path.<name>} in favourite list entries:\n");
-    yaml.push_str("#   path:\n");
-    yaml.push_str("#     drive1: d:\\\\drive1\n");
-    yaml.push_str("#     drive2: d:\\\\drive2\n");
-    yaml.push_str("\n# local.display.warning-mdi: false hides the warning message box shown when a file opens\n");
-    yaml.push_str("# (its warnings stay in the notice bar above the sheet).\n");
-    yaml.push_str("# local.opened formats the open-file list; local.history formats the history list. Each\n");
+    yaml.push_str("\n# local.opened formats the open-file list; local.history formats the history list. Each\n");
     yaml.push_str("# item has two lines: 'name' is the file name line and 'dir' the gray directory line\n");
     yaml.push_str("# (\"\" leaves it out). Leading spaces in 'dir' are kept, so the gray line can be indented.\n");
     yaml.push_str("# Placeholders: {fn} = file name, {e} = extension without the dot, {fne} = file name with\n");
     yaml.push_str("# extension, {dir} = containing folder. Padding uses Python-style specs, e.g. {fne:<10}.\n");
     yaml.push_str("# The earlier one-line form 'opened: \"{fne:<10} [{dir}]\"' is still accepted and split at {dir}.\n");
-    yaml.push_str("\n# reload-hint: how the reload notice blinks: [on_ms, off_ms, count] (also accepted under\n");
-    yaml.push_str("# local.reload-hint and local.display.reload-hint, which override this top-level value).\n");
-    yaml.push_str("reload-hint: [100, 400, 3]\n");
     yaml
 }
 
@@ -2083,6 +2202,7 @@ mod tests {
             warning_mdi: true,
             filespace: Filespace::default(),
             reload_hint: ReloadHint::default(),
+            history_formats: Vec::new(),
             paths: Vec::new(),
             favourite_list: Vec::new(),
         }
@@ -2366,6 +2486,238 @@ local:
     }
 
     #[test]
+    fn top_level_display_block_parses_filespace_flags_reload_hint_and_history_templates() {
+        // The user's shape: display settings at the top level, the local row formats and paths
+        // below it, and display.history templates with a newline, padding and symbols.
+        let text = r##"
+local:
+  path: {drive1: d:\drive1, drive2: d:\drive2}
+  opened: {name: "{fne}", dir: "  [{dir}]"}
+  history: {name: "{fne}", dir: "  [{dir}]"}
+  favourite:
+    name: "{fne}"
+    dir: "  [{dir}]"
+    list:
+      - { fontcolor: "#000000", backcolor: "#009933", file: "{path.drive1}\e*.xlsx" }
+display:
+  filespace:
+    dock: right
+    hidetime: 5
+    margin: [1, 0, 1, 0]
+  warning-mdi: false
+  reload-hint: [1500, 500, 3]
+  history:
+    - {item: format, fmt: "格式[{style}]: {A:^5} -> {B:<3}"}
+    - {item: modify, fmt: "{src}: {A:^5}\n{dst}: {B:<3}"}
+    - {item: forecolor, fmt: "{src}: ✔️前景颜色{A} -> {B}"}
+    - {item: backcolor, fmt: "{src}: ☑️背景颜色{A} -> {B}"}
+"##;
+        let parsed = parse_settings(text);
+        assert_eq!(
+            parsed.filespace,
+            Filespace { dock: Dock::Right, hide_after_ms: 5000, margin: RowMargin { top: 1, right: 0, bottom: 1, left: 0 } }
+        );
+        assert!(!parsed.warning_mdi);
+        assert_eq!(parsed.reload_hint, ReloadHint { on_ms: 1500, off_ms: 500, count: 3 });
+        assert_eq!(
+            parsed.history_formats,
+            vec![
+                HistoryFormat { item: "format".to_string(), fmt: "格式[{style}]: {A:^5} -> {B:<3}".to_string() },
+                // The YAML double-quoted `\n` is one newline; the braces, padding specs and arrows
+                // are kept exactly as written.
+                HistoryFormat { item: "modify".to_string(), fmt: "{src}: {A:^5}\n{dst}: {B:<3}".to_string() },
+                HistoryFormat { item: "forecolor".to_string(), fmt: "{src}: ✔️前景颜色{A} -> {B}".to_string() },
+                HistoryFormat { item: "backcolor".to_string(), fmt: "{src}: ☑️背景颜色{A} -> {B}".to_string() },
+            ]
+        );
+        assert_eq!(
+            parsed.paths,
+            vec![("drive1".to_string(), r"d:\drive1".to_string()), ("drive2".to_string(), r"d:\drive2".to_string())],
+            "unquoted Windows paths keep their backslashes"
+        );
+        assert_eq!(parsed.opened, RowFormat::Lines { name: "{fne}".to_string(), dir: "  [{dir}]".to_string() });
+        assert_eq!(parsed.history, RowFormat::Lines { name: "{fne}".to_string(), dir: "  [{dir}]".to_string() });
+        assert_eq!(parsed.favourite, RowFormat::Lines { name: "{fne}".to_string(), dir: "  [{dir}]".to_string() });
+        assert_eq!(
+            parsed.favourite_list,
+            vec![FavouriteItem {
+                file: r"{path.drive1}\e*.xlsx".to_string(),
+                font_color: Some("#000000".to_string()),
+                back_color: Some("#009933".to_string()),
+            }],
+            r"a quoted path with an unknown `\e` escape keeps its backslash"
+        );
+    }
+
+    #[test]
+    fn top_level_display_accepts_flow_and_mixed_mappings() {
+        let flow = parse_settings(
+            "display: {filespace: {dock: right, hidetime: 2.5}, warning-mdi: false, reload-hint: [1500, 500, 3]}",
+        );
+        assert_eq!(flow.filespace, Filespace { dock: Dock::Right, hide_after_ms: 2500, ..Filespace::default() });
+        assert!(!flow.warning_mdi);
+        assert_eq!(flow.reload_hint, ReloadHint { on_ms: 1500, off_ms: 500, count: 3 });
+
+        let block_flow = parse_settings("display:\n  filespace: {dock: right, margin: [1, 2]}\n  warning-mdi: false\n");
+        assert_eq!(
+            block_flow.filespace,
+            Filespace { dock: Dock::Right, hide_after_ms: 0, margin: RowMargin { top: 1, right: 2, bottom: 1, left: 2 } }
+        );
+        assert!(!block_flow.warning_mdi);
+
+        let history = parse_settings(r##"display: {history: [{item: modify, fmt: "new\nline {A}"}, {item: clear, fmt: "C {src}"}]}"##);
+        assert_eq!(
+            history.history_formats,
+            vec![
+                HistoryFormat { item: "modify".to_string(), fmt: "new\nline {A}".to_string() },
+                HistoryFormat { item: "clear".to_string(), fmt: "C {src}".to_string() },
+            ]
+        );
+        // A malformed top-level display is ignored without losing the local settings beside it.
+        let bad_display = parse_settings("display: [not, a, map]\nlocal:\n  opened: \"{fn}\"\n");
+        assert_eq!(bad_display, formats(RowFormat::OneLine("{fn}".to_string()), RowFormat::default()));
+    }
+
+    #[test]
+    fn display_settings_merge_by_precedence_and_field() {
+        // defaults < top-level reload-hint < display < local.reload-hint < local.display
+        let all = "reload-hint: [110, 220, 2]\n\
+display:\n  reload-hint: [130, 240, 3]\n  filespace:\n    dock: right\n    hidetime: 5\n    margin: [1, 2, 3, 4]\n  warning-mdi: false\n\
+local:\n  reload-hint: [150, 260, 4]\n  display:\n    reload-hint: [170]\n    filespace:\n      margin: [5, 0, 5, 0]\n    warning-mdi: true\n";
+        let parsed = parse_settings(all);
+        assert_eq!(parsed.reload_hint, ReloadHint { on_ms: 170, off_ms: 260, count: 4 });
+        assert_eq!(
+            parsed.filespace,
+            Filespace { dock: Dock::Right, hide_after_ms: 5000, margin: RowMargin { top: 5, right: 0, bottom: 5, left: 0 } },
+            "a top-level dock/hidetime and a local.display margin both apply"
+        );
+        assert!(parsed.warning_mdi, "local.display.warning-mdi overrides display.warning-mdi");
+
+        // Removing a layer falls back to the next one down; the legacy top-level reload-hint still
+        // works on its own.
+        assert_eq!(
+            parse_settings("reload-hint: [110, 220, 2]\ndisplay:\n  reload-hint: [130, 240, 3]\nlocal:\n  reload-hint: [150, 260, 4]\n").reload_hint,
+            ReloadHint { on_ms: 150, off_ms: 260, count: 4 }
+        );
+        assert_eq!(
+            parse_settings("reload-hint: [110, 220, 2]\ndisplay:\n  reload-hint: [130, 240, 3]\n").reload_hint,
+            ReloadHint { on_ms: 130, off_ms: 240, count: 3 }
+        );
+        assert_eq!(
+            parse_settings("reload-hint: [110, 220, 2]\n").reload_hint,
+            ReloadHint { on_ms: 110, off_ms: 220, count: 2 }
+        );
+        assert_eq!(parse_settings("").reload_hint, ReloadHint::default());
+        // A malformed higher layer changes nothing, so the value below it stays.
+        assert_eq!(
+            parse_settings("display:\n  reload-hint: [130, 240, 3]\nlocal: {reload-hint: nope}\n").reload_hint,
+            ReloadHint { on_ms: 130, off_ms: 240, count: 3 }
+        );
+
+        // The order of the display and local blocks in the file does not change the precedence, and
+        // a local.display filespace only replaces the fields it names.
+        let reversed = "local:\n  display:\n    reload-hint: [170]\n    filespace:\n      margin: [5, 0, 5, 0]\n  reload-hint: [150, 260, 4]\n\
+display:\n  reload-hint: [130, 240, 3]\n  filespace:\n    dock: right\n    hidetime: 5\n    margin: [1, 2, 3, 4]\n";
+        let parsed = parse_settings(reversed);
+        assert_eq!(parsed.reload_hint, ReloadHint { on_ms: 170, off_ms: 260, count: 4 });
+        assert_eq!(
+            parsed.filespace,
+            Filespace { dock: Dock::Right, hide_after_ms: 5000, margin: RowMargin { top: 5, right: 0, bottom: 5, left: 0 } }
+        );
+    }
+
+    #[test]
+    fn display_history_templates_parse_forms_duplicates_and_malformed() {
+        // Flow sequence of flow mappings.
+        let flow = parse_settings(r##"display: {history: [{item: clear, fmt: "C {src}"}, {item: copy, fmt: "P {src}"}]}"##);
+        assert_eq!(
+            flow.history_formats,
+            vec![
+                HistoryFormat { item: "clear".to_string(), fmt: "C {src}".to_string() },
+                HistoryFormat { item: "copy".to_string(), fmt: "P {src}".to_string() },
+            ]
+        );
+        // Block sequence of block mappings (`- item:` with the `fmt:` on an indented line).
+        let block = r##"display:
+  history:
+    - item: rename
+      fmt: "{src} -> {dst}"
+    - item: add
+      fmt: "add {dst}"
+"##;
+        assert_eq!(
+            parse_settings(block).history_formats,
+            vec![
+                HistoryFormat { item: "rename".to_string(), fmt: "{src} -> {dst}".to_string() },
+                HistoryFormat { item: "add".to_string(), fmt: "add {dst}".to_string() },
+            ]
+        );
+        // A repeated item replaces its earlier template in place and keeps the first position.
+        let duplicates = r##"display:
+  history:
+    - {item: modify, fmt: "first"}
+    - {item: format, fmt: "second"}
+    - {item: modify, fmt: "third"}
+"##;
+        assert_eq!(
+            parse_settings(duplicates).history_formats,
+            vec![
+                HistoryFormat { item: "modify".to_string(), fmt: "third".to_string() },
+                HistoryFormat { item: "format".to_string(), fmt: "second".to_string() },
+            ]
+        );
+        // Malformed entries are skipped without losing the valid ones around them; item is trimmed
+        // and a fmt with surrounding spaces is kept as written (only its emptiness is checked).
+        let malformed = r##"display:
+  history:
+    - {item: keep, fmt: "ok {A}"}
+    - plain
+    - {item: missing-fmt}
+    - {fmt: "missing-item"}
+    - {item: "", fmt: "x"}
+    - {item: blank, fmt: "   "}
+    - {item: "  padded  ", fmt: "  kept  "}
+    - [nested]
+    - {item: also-keep, fmt: "ok {B}"}
+"##;
+        assert_eq!(
+            parse_settings(malformed).history_formats,
+            vec![
+                HistoryFormat { item: "keep".to_string(), fmt: "ok {A}".to_string() },
+                HistoryFormat { item: "padded".to_string(), fmt: "  kept  ".to_string() },
+                HistoryFormat { item: "also-keep".to_string(), fmt: "ok {B}".to_string() },
+            ]
+        );
+        // Not a sequence: no templates; an empty sequence is a valid, empty list.
+        assert!(parse_settings("display: {history: nope}").history_formats.is_empty());
+        assert!(parse_settings("display:\n  history: []\n").history_formats.is_empty());
+        // A later display.history replaces the whole list; a malformed one changes nothing, and
+        // an empty one clears it.
+        let both = "display:\n  history:\n    - {item: modify, fmt: \"top\"}\n    - {item: clear, fmt: \"top clear\"}\nlocal:\n  display:\n    history:\n      - {item: format, fmt: \"local\"}\n";
+        assert_eq!(
+            parse_settings(both).history_formats,
+            vec![HistoryFormat { item: "format".to_string(), fmt: "local".to_string() }],
+            "local.display.history overrides display.history as a field"
+        );
+        let kept = "display:\n  history:\n    - {item: modify, fmt: \"top\"}\nlocal:\n  display:\n    history: nope\n";
+        assert_eq!(
+            parse_settings(kept).history_formats,
+            vec![HistoryFormat { item: "modify".to_string(), fmt: "top".to_string() }]
+        );
+        let cleared = "display:\n  history:\n    - {item: modify, fmt: \"top\"}\nlocal:\n  display:\n    history: []\n";
+        assert!(parse_settings(cleared).history_formats.is_empty());
+        // At most 100 distinct items are kept.
+        let mut many = String::from("display:\n  history:\n");
+        for i in 0..105 {
+            many.push_str(&format!("    - {{item: item{i}, fmt: \"f{i}\"}}\n"));
+        }
+        let capped = parse_settings(&many);
+        assert_eq!(capped.history_formats.len(), 100);
+        assert_eq!(capped.history_formats[0].item, "item0");
+        assert_eq!(capped.history_formats[99].item, "item99");
+    }
+
+    #[test]
     fn earlier_one_line_formats_are_still_read_and_split() {
         let text = r#"
 local:
@@ -2522,12 +2874,23 @@ other:
             "local:\n  display:\n    filespace:\n      margin:\n        - 1\n        - x\n",
             "local:\n  favourite:\n    list:\n      - [nested]\n      - { file: \"bad\n",
             "local: {path: [a, b], favourite: {list: {file: x}}}\n",
+            "display:",
+            "display: [a, b]",
+            "display: {",
+            "display: {history: [{item: x, fmt: \"unterminated}]}",
+            "display:\n  history:\n    - {\n    - {item: x, fmt: \"y\"\n",
+            "display:\n  history:\n    - item: x\n      fmt:\n    - item: y\n      fmt: \"z\"\n",
+            "display:\n  history: [{item: x, fmt: \"\\uD800\"}]\n",
+            "display:\n  history:\n    - [a]\n    - {item: {nested: x}, fmt: nope}\n",
+            "display:\n  filespace:\n    margin: [1, 2, 3, 4]\n  warning-mdi: false\n  reload-hint: [1500, 500, 3]\n",
+            "display:\n  filespace: {dock: right}\n  history: {item: x, fmt: y}\n",
         ];
         for text in inputs {
             let parsed = parse_settings(text);
             let _ = parsed.opened.lines("c:/a/diag.xlsx");
             let _ = parsed.history.lines("c:/a/diag.xlsx");
             let _ = parsed.warning_mdi;
+            let _ = parsed.history_formats.len();
         }
         assert_eq!(
             parse_settings("local:\n  opened: 1\n  history: true\n"),
@@ -2536,27 +2899,28 @@ other:
     }
 
     #[test]
-    fn default_settings_yaml_starts_with_local_and_roundtrips() {
+    fn default_settings_yaml_starts_with_display_and_roundtrips() {
         let yaml = default_settings_yaml();
-        let sample = r#"local:
-  display:
-    filespace:
-      dock: left # 已打开的文件这个工作区放左边或右边（left | right）
-      hidetime: 0 # 秒；大于 0 时，鼠标离开文件区这么久后自动收起，移到文件区自动展开（0 不自动收起）
-      margin: [0, 0, 0, 0] # 每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值
-    warning-mdi: true # 设为 false 时不显示打开文件时的警告框（警告仍显示在顶部提示条）
-  opened:
-    name: "{fne}" # diag.xlsx
-    dir:  "  [{dir}]" # diag.xlsx  [c:\abc], {fn}表示文件名,{e}表示拓展名,{fne}表示文件名.ext,{dir}表示文件目录
-  history:
-    name: "{fne}"
-    dir:  "  [{dir}]"
+        let sample = r#"display:
+  filespace:
+    dock: left # 已打开的文件这个工作区放左边或右边（left | right）
+    hidetime: 0 # 秒；大于 0 时，鼠标离开文件区这么久后自动收起，移到文件区自动展开（0 不自动收起）
+    margin: [0, 0, 0, 0] # 每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值
+  warning-mdi: true # 设为 false 时不显示打开文件时的警告框（警告仍显示在顶部提示条）
+  reload-hint: [100, 400, 3] # 重新加载提示的闪烁：[显示毫秒, 隐藏毫秒, 次数]
 "#;
         assert!(yaml.starts_with(sample), "{yaml}");
-        for placeholder in ["{fn}", "{e}", "{fne}", "{dir}"] {
-            assert!(yaml.contains(placeholder), "{yaml}");
+        // The top-level display block comes before local: the display settings' new home.
+        let local_at = yaml.find("\nlocal:\n").expect("a local block");
+        let comment_at = yaml.find("\n# The display block above").expect("the display/local comment");
+        assert!(comment_at < local_at, "{yaml}");
+        for placeholder in ["{fn}", "{e}", "{fne}", "{dir}", "{src}", "{dst}", "{A}", "{B}", "{style}"] {
+            assert!(yaml.contains(placeholder), "missing placeholder {placeholder}: {yaml}");
         }
+        // The generated file parses back to the defaults with no history overrides.
         assert_eq!(parse_settings(&yaml), Formats::default());
+        assert!(parse_settings(&yaml).history_formats.is_empty(), "the history templates are only a commented example");
+
         assert_eq!(parse_settings(&yaml).filespace, Filespace::default(), "the default docks left and never auto-hides");
         assert_eq!(parse_settings(&yaml.replace("hidetime: 0", "hidetime: 5")).filespace.hide_after_ms, 5000);
         assert_eq!(parse_settings(&yaml.replace("dock: left", "dock: right")).filespace.dock, Dock::Right);
@@ -2568,7 +2932,8 @@ other:
         assert!(yaml.contains("  favourite:\n    name: \"{fne}\"\n    dir:  \"  [{dir}]\"\n"), "{yaml}");
         assert!(yaml.contains("#   list:\n"), "{yaml}");
         assert!(yaml.contains("# local.path names the folders used by {path.<name>}"), "{yaml}");
-        assert!(yaml.contains("reload-hint: [100, 400, 3]\n"), "{yaml}");
+        assert!(yaml.contains("#   path:\n"), "{yaml}");
+        assert!(yaml.contains("  reload-hint: [100, 400, 3]"), "{yaml}");
         assert_eq!(
             parse_settings(&yaml.replace("reload-hint: [100, 400, 3]", "reload-hint: [50, 250, 2]")).reload_hint,
             ReloadHint { on_ms: 50, off_ms: 250, count: 2 }
@@ -2582,6 +2947,41 @@ other:
         // The documentation's example with the warning box turned off reads back as written.
         let hidden = yaml.replace("warning-mdi: true", "warning-mdi: false");
         assert!(!parse_settings(&hidden).warning_mdi);
+    }
+
+    /// Parse the commented `display.history` example lines of the generated `setting.yaml` as if
+    /// the user had removed the leading `#` from each (with the `display`/`history` parents
+    /// restored).
+    fn uncommented_history_templates(yaml: &str) -> Vec<HistoryFormat> {
+        let mut uncommented = String::from("display:\n  history:\n");
+        for line in yaml.lines().filter(|line| line.trim_start().starts_with("#   - {item:")) {
+            uncommented.push_str("    ");
+            uncommented.push_str(line.trim_start().trim_start_matches("#   "));
+            uncommented.push('\n');
+        }
+        parse_settings(&uncommented).history_formats
+    }
+
+    #[test]
+    fn default_settings_yaml_lists_working_history_template_examples() {
+        let yaml = default_settings_yaml();
+        // display.history is a commented example with a default template for every item.
+        assert!(yaml.contains("  # history:"), "{yaml}");
+        for item in ["modify", "format", "forecolor", "backcolor", "clear", "copy", "cut", "paste", "delete", "insert", "add", "rename"] {
+            assert!(yaml.contains(&format!("  #   - {{item: {item}, fmt:")), "missing default history template for {item}: {yaml}");
+        }
+        // Uncommenting the commented history entries yields 12 valid templates, the modify one
+        // still holding its YAML-decoded two-line newline and the two colour items their symbols.
+        let templates = uncommented_history_templates(&yaml);
+        assert_eq!(templates.len(), 12, "{templates:?}");
+        let template = |item: &str| {
+            templates.iter().find(|template| template.item == item).unwrap_or_else(|| panic!("no default history template for {item}"))
+        };
+        assert!(template("modify").fmt.contains('\n'), "the modify default shows old and new on two lines: {:?}", template("modify"));
+        assert_eq!(template("format").fmt, "Format [{style}]: {A} -> {B}");
+        assert_eq!(template("paste").fmt, "{dst}: Paste");
+        assert!(template("forecolor").fmt.contains('\u{2714}'), "the forecolor default keeps its check mark: {:?}", template("forecolor"));
+        assert!(template("backcolor").fmt.contains('\u{2611}'), "the backcolor default keeps its boxed check mark: {:?}", template("backcolor"));
     }
 
     #[test]

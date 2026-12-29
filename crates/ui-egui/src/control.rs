@@ -362,7 +362,7 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
                 (
                     "ui.history",
                     "Operation history",
-                    "{} → {open, doc, title, position, total, activeSheet, grouping, steps: [{index, label, state: done|current|redo, ops: [{op, sheet, cell|range, before, after, fromSheet, fromRange, cut, count}]}]}: the active workbook's undo/redo steps, newest last (index 0 is the initial state)",
+                    "{} → {open, doc, title, position, total, activeSheet, grouping, steps: [{index, label, state: done|current|redo, ops: [{item, op, sheet, src, dst, A, B, style?, range?, cell?, before?, after?, fromSheet?, fromRange?, cut?, count?}]}]}: the active workbook's undo/redo steps, newest last (index 0 is the initial state). `item` names the display.history template (modify, format, forecolor, backcolor, clear, copy, cut, paste, delete, insert, add, rename); `src`/`dst` are cell/range references, `A`/`B` old/new display (values for modify, style values for format, #RRGGBB or null for forecolor/backcolor); format ops add `style` (Font Size, Font, Bold, ...); paste is preceded by a copy or cut op from its source",
                 ),
                 (
                     "ui.history.toggle",
@@ -372,7 +372,7 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
                 (
                     "ui.history.go",
                     "Go to a history step",
-                    "{step: 0..total} restores the active workbook to the state after that step, undoing or redoing as many steps as needed → ui.history; a dirty cell draft is committed first",
+                    "{step: 0..total} restores the active workbook to the state after that step, undoing or redoing as many steps as needed, then selects and scrolls to the changed cells (the visible focus) and scrolls the history panel to the current row → ui.history plus {focus: {sheet, range}|null}; a dirty cell draft is committed first",
                 ),
                 (
                     "ui.printSettings",

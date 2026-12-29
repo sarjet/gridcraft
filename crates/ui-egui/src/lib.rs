@@ -47,6 +47,7 @@ pub mod frame;
 pub mod framework;
 pub mod function_library;
 pub mod grid;
+pub mod history_format;
 pub mod history_panel;
 pub mod i18n;
 pub mod icons;

@@ -10,6 +10,7 @@
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Align, Align2, Color32, CornerRadius, CursorIcon, Key, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use gridcraft_engine::core::{CellRef, RangeRef};
 use serde_json::Value as Json;
 
 use crate::file_memory::Dock;
@@ -28,42 +29,22 @@ const PAD_Y: f32 = 4.0;
 const LINE_GAP: f32 = 1.0;
 /// At most this many description lines are shown for one step; the rest are counted in a
 /// "+ N more" line.
-const MAX_LINES: usize = 7;
+const MAX_LINES: usize = 12;
 
-/// Operation colours, the palette the user asked for: orange, yellow, green, blue, purple, black,
-/// white/grey, brown and red. A coloured square is painted (as a coloured "■") in front of each
-/// operation; the operation word and the cell or range are always there too, so colour is never
-/// the only signal.
-fn colour_old() -> Color32 {
-    Color32::from_rgb(255, 152, 0) // orange: the value before the change
-}
-fn colour_new() -> Color32 {
-    Color32::from_rgb(229, 57, 53) // red: the value after the change
-}
-fn colour_copy() -> Color32 {
-    Color32::from_rgb(33, 150, 243) // blue
-}
-fn colour_cut() -> Color32 {
-    Color32::from_rgb(156, 39, 176) // purple
-}
-fn colour_paste() -> Color32 {
-    Color32::from_rgb(67, 160, 71) // green
-}
-fn colour_clear() -> Color32 {
-    Color32::from_rgb(251, 192, 45) // yellow
-}
-fn colour_delete(dark: bool) -> Color32 {
-    if dark {
-        Color32::from_rgb(200, 200, 200) // black on a light theme, light grey on a dark one
-    } else {
-        Color32::from_rgb(55, 55, 55)
+/// The painted colour of a palette square. White and black are adjusted a little so they stay
+/// visible on the light and dark themes; the accessible name still says white/black.
+fn square_colour(palette: crate::history_format::Palette, dark: bool) -> Color32 {
+    use crate::history_format::Palette;
+    match palette {
+        Palette::White if dark => Color32::from_rgb(245, 245, 245),
+        Palette::White => Color32::from_rgb(205, 205, 205),
+        Palette::Black if dark => Color32::from_rgb(160, 160, 160),
+        Palette::Black => Color32::from_rgb(45, 45, 45),
+        other => {
+            let [r, g, b] = other.rgb();
+            Color32::from_rgb(r, g, b)
+        }
     }
-}
-fn colour_insert() -> Color32 {
-    Color32::from_rgb(141, 110, 99) // brown
-}
-fn colour_format() -> Color32 {
-    Color32::from_rgb(158, 158, 158) // grey (the "white" square of the palette)
 }
 
 /// The history panel's state. Shared by all workbook windows, like the file list.
@@ -71,6 +52,8 @@ fn colour_format() -> Color32 {
 pub struct HistoryPanel {
     /// The panel is showing beside the file list.
     pub open: bool,
+    /// The next draw scrolls the history list to the current step (after a jump restored one).
+    pub(crate) reveal_current: bool,
     cached: Option<Cached>,
 }
 
@@ -138,7 +121,9 @@ impl SheetApp {
     }
 
     /// `ui.history.go`: restores the active workbook to the state after step `step` (0 is the
-    /// initial state), undoing or redoing as many steps as needed.
+    /// initial state), undoing or redoing as many steps as needed. The restored step's cells are
+    /// selected and scrolled into view (the "visible focus"), and the history list scrolls to the
+    /// current row.
     pub fn history_go(&mut self, step: u64) -> Result<Json, String> {
         // A half-typed cell is a step of its own once committed; commit it first so the step
         // numbers the caller clicked stay the same timeline.
@@ -160,8 +145,111 @@ impl SheetApp {
             ("edit.redo", serde_json::json!({"steps": (step - position) as u32}))
         };
         self.run(command, params)?;
-        Ok(self.history_json())
+        self.history_panel.reveal_current = true;
+        let mut focus: Option<Json> = None;
+        if step > 0
+            && let Some(ops) = steps(self)
+                .and_then(|data| data.get("steps").and_then(Json::as_array).and_then(|rows| rows.get(step)).cloned())
+                .and_then(|row| row.get("ops").and_then(Json::as_array).cloned())
+            && let Some((sheet, range)) = focus_target(&ops)
+        {
+            let active_sheet = self.session.active().and_then(|d| d.wb.active().map(|sh| sh.name.clone())).unwrap_or_default();
+            if sheet != active_sheet {
+                self.run("sheet.activate", serde_json::json!({"sheet": sheet}))?;
+            }
+            if !range.is_empty() {
+                self.run("selection.set", serde_json::json!({"range": range}))?;
+            }
+            self.grid.ensure_visible = true;
+            self.grid.reveal_moving_end = false;
+            self.grid.reveal_from = None;
+            focus = Some(serde_json::json!({"sheet": sheet, "range": if range.is_empty() { Json::Null } else { Json::String(range) }}));
+        } else {
+            // The initial state has no step of its own: bring the restored selection into view.
+            self.grid.ensure_visible = true;
+            self.grid.reveal_moving_end = false;
+            self.grid.reveal_from = None;
+        }
+        let mut out = self.history_json();
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("focus".into(), focus.unwrap_or(Json::Null));
+        }
+        Ok(out)
     }
+}
+
+/// The sheet and range a step's ops point at, for making its changes visible: the destination
+/// of a paste, otherwise the bounding range of the changed cells/ranges (whole-row and
+/// whole-column references are used as they are); a new or renamed sheet is activated.
+fn focus_target(ops: &[Json]) -> Option<(String, String)> {
+    // A paste makes its destination the place to look at (the source copy/cut op is skipped).
+    for op in ops.iter().rev() {
+        if item_of(op) == "paste" {
+            let sheet = op.get("sheet").and_then(Json::as_str).unwrap_or("").to_string();
+            let range = op
+                .get("range")
+                .and_then(Json::as_str)
+                .or_else(|| op.get("dst").and_then(Json::as_str))
+                .unwrap_or("")
+                .to_string();
+            if !sheet.is_empty() && !range.is_empty() {
+                return Some((sheet, range));
+            }
+        }
+    }
+    let mut sheet = String::new();
+    let mut refs: Vec<String> = Vec::new();
+    for op in ops {
+        let item = item_of(op);
+        if matches!(item.as_str(), "copy" | "cut") {
+            continue;
+        }
+        if matches!(item.as_str(), "add" | "rename") {
+            let name = op.get("dst").or_else(|| op.get("to")).or_else(|| op.get("sheet")).and_then(Json::as_str).unwrap_or("");
+            if !name.is_empty() {
+                return Some((name.to_string(), String::new()));
+            }
+        }
+        if item == "delete" && op.get("op").and_then(Json::as_str) == Some("deleteSheet") {
+            continue;
+        }
+        let s = op.get("sheet").and_then(Json::as_str).unwrap_or("");
+        let r = op.get("range").and_then(Json::as_str).or_else(|| op.get("cell").and_then(Json::as_str)).unwrap_or("");
+        if s.is_empty() || r.is_empty() {
+            continue;
+        }
+        if sheet.is_empty() {
+            sheet = s.to_string();
+        }
+        if s == sheet {
+            refs.push(r.to_string());
+        }
+    }
+    let first = refs.first()?.clone();
+    if refs.len() == 1 {
+        return Some((sheet, first));
+    }
+    // Several cells/ranges (a range edit lists each cell): select their bounding range.
+    let mut bounds: Option<(u32, u32, u32, u32)> = None;
+    for r in &refs {
+        for part in r.split(',') {
+            let part = part.rsplit_once('!').map_or(part, |(_, body)| body);
+            let Some(rr) = RangeRef::parse(part.trim()) else { return Some((sheet, first)) };
+            if rr.is_full_rows() || rr.is_full_cols() {
+                return Some((sheet, first));
+            }
+            bounds = Some(match bounds {
+                None => (rr.start.row, rr.start.col, rr.end.row, rr.end.col),
+                Some((r1, c1, r2, c2)) => (
+                    r1.min(rr.start.row),
+                    c1.min(rr.start.col),
+                    r2.max(rr.end.row),
+                    c2.max(rr.end.col),
+                ),
+            });
+        }
+    }
+    bounds.map(|(r1, c1, r2, c2)| (sheet, RangeRef::new(CellRef::new(r1, c1), CellRef::new(r2, c2)).a1()))
 }
 
 /// A piece of one description line.
@@ -171,10 +259,12 @@ struct Seg {
     color: Color32,
     size: f32,
     bold: bool,
+    /// What a screen reader says instead of `text` (colour squares: the colour's name, not "■").
+    label: Option<String>,
 }
 
 fn seg(text: impl Into<String>, color: Color32, size: f32, bold: bool) -> Seg {
-    Seg { text: text.into(), color, size, bold }
+    Seg { text: text.into(), color, size, bold, label: None }
 }
 
 /// A description line: a list of coloured pieces laid out with wrapping.
@@ -198,7 +288,7 @@ fn line_job(segs: &[Seg], width: f32, fade: f32) -> LayoutJob {
 
 /// The plain text of a line, for the accessible name.
 fn line_text(segs: &[Seg]) -> String {
-    segs.iter().map(|s| s.text.as_str()).collect()
+    segs.iter().map(|s| s.label.as_deref().unwrap_or(s.text.as_str())).collect()
 }
 
 /// Cuts `text` to at most `max` characters, adding an ellipsis when cut.
@@ -210,148 +300,85 @@ fn clip(text: &str, max: usize) -> String {
     out
 }
 
-/// `Sheet!A1` (quoted when the sheet name needs it) unless the sheet is the active one.
-fn sheet_prefix(sheet: &str, active: &str) -> String {
-    if sheet.is_empty() || sheet == active {
-        return String::new();
+/// The `display.history` item name for an op; ops from older results without `item` are mapped
+/// from their detail `op`.
+fn item_of(op: &Json) -> String {
+    if let Some(item) = op.get("item").and_then(Json::as_str) {
+        return item.to_string();
     }
-    if sheet.contains(|c: char| c.is_whitespace() || c == '!' || c == '\'' || c == '[' || c == ']') {
-        format!("'{}'!", sheet.replace('\'', "''"))
-    } else {
-        format!("{sheet}!")
-    }
-}
-
-/// A cell or range reference for display.
-fn cell_ref(sheet: &str, at: &str, active: &str) -> String {
-    format!("{}{at}", sheet_prefix(sheet, active))
-}
-
-/// How a value reads in the history: text in quotes, numbers/bools/errors as written, formulas
-/// with their `=`, the empty cell as the translated word.
-fn value_text(lang: crate::i18n::Language, value: Option<&Json>) -> String {
-    let Some(value) = value else { return lang.tr("(empty)").to_string() };
-    let kind = value.get("kind").and_then(Json::as_str).unwrap_or("empty");
-    let text = value.get("text").and_then(Json::as_str).unwrap_or("");
+    let kind = op.get("op").and_then(Json::as_str).unwrap_or("");
     match kind {
-        "empty" => lang.tr("(empty)").to_string(),
-        "text" => {
-            let one_line = text.replace('\r', "").replace('\n', "↵").replace('\t', " ");
-            format!("\"{}\"", clip(&one_line.replace('"', "\\\""), 40))
-        }
-        "python" => format!("Py: {}", clip(&text.replace(['\r', '\n'], " "), 40)),
-        _ => clip(&text.replace(['\r', '\n'], " "), 48),
+        "cell" | "modify" => "modify",
+        "format" => "format",
+        "forecolor" => "forecolor",
+        "backcolor" => "backcolor",
+        "clear" => "clear",
+        "copy" => "copy",
+        "cut" => "cut",
+        "paste" => "paste",
+        "deleteRows" | "deleteColumns" | "deleteSheet" => "delete",
+        "insertRows" | "insertColumns" => "insert",
+        "addSheet" => "add",
+        "renameSheet" => "rename",
+        _ => "",
+    }
+    .to_string()
+}
+
+/// A string field of an op, with `null`/absent -> `None` (a colour placeholder's "no colour").
+fn op_field(op: &Json, key: &str) -> Option<String> {
+    match op.get(key) {
+        Some(Json::String(text)) => Some(text.clone()),
+        Some(Json::Null) | None => None,
+        Some(other) => Some(other.to_string()),
     }
 }
 
-/// The lines describing one step's `ops`.
-fn op_lines(app: &SheetApp, t: &Tokens, steps: &[Json], active: &str, dark: bool) -> Vec<Line> {
+/// The lines describing one step's `ops`, formatted from `display.history` (or the built-in
+/// defaults). Each op may produce several lines (`\n` in the template).
+fn op_lines(app: &SheetApp, t: &Tokens, steps: &[Json], dark: bool) -> Vec<Line> {
+    use crate::history_format::{Piece, Placeholders, default_template, format_template, square_label};
+
     let lang = app.ui.language;
+    let custom = &app.file_list.formats().history_formats;
     let mut lines: Vec<Line> = Vec::new();
-    let marker = |c: Color32| seg("■", c, 12.5, false);
     for op in steps {
-        let kind = op.get("op").and_then(Json::as_str).unwrap_or("");
-        let sheet = op.get("sheet").and_then(Json::as_str).unwrap_or("");
-        let range = op.get("range").and_then(Json::as_str).unwrap_or("");
-        let mut line: Line = Vec::new();
-        match kind {
-            "cell" => {
-                let cell = op.get("cell").and_then(Json::as_str).unwrap_or("");
-                line.push(seg(cell_ref(sheet, cell, active), t.text, 11.5, true));
-                line.push(seg(": ", t.text_dim, 11.5, false));
-                line.push(marker(colour_old()));
-                line.push(seg(" ", t.text_dim, 11.5, false));
-                line.push(seg(value_text(lang, op.get("before")), t.text_dim, 11.5, false));
-                line.push(seg("  →  ", t.text_dim, 11.5, false));
-                line.push(marker(colour_new()));
-                line.push(seg(" ", t.text_dim, 11.5, false));
-                line.push(seg(value_text(lang, op.get("after")), t.text, 11.5, false));
-            }
-            "format" => {
-                let r = if range.is_empty() { op.get("cell").and_then(Json::as_str).unwrap_or("") } else { range };
-                line.push(seg(cell_ref(sheet, r, active), t.text, 11.5, true));
-                line.push(seg(": ", t.text_dim, 11.5, false));
-                line.push(marker(colour_format()));
-                line.push(seg(" ", t.text_dim, 11.5, false));
-                line.push(seg(lang.tr("format"), t.text, 11.5, false));
-            }
-            "clear" => {
-                line.push(seg(cell_ref(sheet, range, active), t.text, 11.5, true));
-                line.push(seg(": ", t.text_dim, 11.5, false));
-                line.push(marker(colour_clear()));
-                line.push(seg(" ", t.text_dim, 11.5, false));
-                line.push(seg(lang.tr("clear"), t.text, 11.5, false));
-            }
-            "copy" | "cut" => {
-                let color = if kind == "cut" { colour_cut() } else { colour_copy() };
-                line.push(seg(cell_ref(sheet, range, active), t.text, 11.5, true));
-                line.push(seg(": ", t.text_dim, 11.5, false));
-                line.push(marker(color));
-                line.push(seg(" ", t.text_dim, 11.5, false));
-                line.push(seg(lang.tr(if kind == "cut" { "cut" } else { "copy" }), t.text, 11.5, false));
-            }
-            "paste" => {
-                let from_sheet = op.get("fromSheet").and_then(Json::as_str);
-                let from_range = op.get("fromRange").and_then(Json::as_str);
-                if let (Some(fs), Some(fr)) = (from_sheet, from_range) {
-                    let cut = op.get("cut").and_then(Json::as_bool).unwrap_or(false);
-                    let mut from: Line = Vec::new();
-                    from.push(seg(cell_ref(fs, fr, active), t.text_dim, 11.5, true));
-                    from.push(seg(": ", t.text_dim, 11.5, false));
-                    from.push(marker(if cut { colour_cut() } else { colour_copy() }));
-                    from.push(seg(" ", t.text_dim, 11.5, false));
-                    from.push(seg(lang.tr(if cut { "cut" } else { "copy" }), t.text_dim, 11.5, false));
-                    lines.push(from);
+        let item = item_of(op);
+        let src = op_field(op, "src").or_else(|| op_field(op, "cell")).or_else(|| op_field(op, "range")).unwrap_or_default();
+        let dst = op_field(op, "dst").unwrap_or_else(|| src.clone());
+        let a = op_field(op, "A");
+        let b = op_field(op, "B");
+        let style = op_field(op, "style").unwrap_or_default();
+        let count = op.get("count").and_then(Json::as_u64);
+        let values = Placeholders { src: &src, dst: &dst, a: a.as_deref(), b: b.as_deref(), style: &style, count };
+        let rendered = match custom.iter().rev().find(|f| f.item == item).map(|f| f.fmt.clone()) {
+            Some(fmt) => format_template(&fmt, &item, &values, lang),
+            None => match default_template(&item) {
+                Some(default) => format_template(lang.tr(default), &item, &values, lang),
+                None => {
+                    // An op kind without a template (a future engine addition): show its JSON.
+                    lines.push(vec![seg(op.to_string(), t.text_dim, 11.0, false)]);
+                    continue;
                 }
-                line.push(seg(cell_ref(sheet, range, active), t.text, 11.5, true));
-                line.push(seg(": ", t.text_dim, 11.5, false));
-                line.push(marker(colour_paste()));
-                line.push(seg(" ", t.text_dim, 11.5, false));
-                line.push(seg(lang.tr("paste"), t.text, 11.5, false));
-            }
-            "deleteRows" | "deleteColumns" => {
-                line.push(seg(cell_ref(sheet, range, active), t.text, 11.5, true));
-                line.push(seg(": ", t.text_dim, 11.5, false));
-                line.push(marker(colour_delete(dark)));
-                line.push(seg(" ", t.text_dim, 11.5, false));
-                line.push(seg(lang.tr("delete"), t.text, 11.5, false));
-            }
-            "insertRows" | "insertColumns" => {
-                line.push(seg(cell_ref(sheet, range, active), t.text, 11.5, true));
-                line.push(seg(": ", t.text_dim, 11.5, false));
-                line.push(marker(colour_insert()));
-                line.push(seg(" ", t.text_dim, 11.5, false));
-                line.push(seg(lang.tr("insert"), t.text, 11.5, false));
-            }
-            "addSheet" | "deleteSheet" => {
-                let name = op.get("sheet").and_then(Json::as_str).unwrap_or("");
-                line.push(seg(name.to_string(), t.text, 11.5, true));
-                line.push(seg(": ", t.text_dim, 11.5, false));
-                if kind == "addSheet" {
-                    line.push(marker(colour_insert()));
-                    line.push(seg(" ", t.text_dim, 11.5, false));
-                    line.push(seg(lang.tr("add"), t.text, 11.5, false));
-                } else {
-                    line.push(marker(colour_delete(dark)));
-                    line.push(seg(" ", t.text_dim, 11.5, false));
-                    line.push(seg(lang.tr("delete"), t.text, 11.5, false));
+            },
+        };
+        for line in rendered {
+            let mut segs = Vec::new();
+            for piece in line {
+                match piece {
+                    Piece::Text(text) => segs.push(seg(text, t.text, 11.5, false)),
+                    Piece::Square { palette, hex } => segs.push(Seg {
+                        text: "■".into(),
+                        color: square_colour(palette, dark),
+                        size: 12.5,
+                        bold: false,
+                        label: Some(square_label(palette, hex.as_deref(), lang)),
+                    }),
                 }
             }
-            "renameSheet" => {
-                let from = op.get("from").and_then(Json::as_str).unwrap_or("");
-                let to = op.get("to").and_then(Json::as_str).unwrap_or("");
-                line.push(seg(format!("{from} → {to}"), t.text, 11.5, true));
-                line.push(seg(": ", t.text_dim, 11.5, false));
-                line.push(marker(colour_format()));
-                line.push(seg(" ", t.text_dim, 11.5, false));
-                line.push(seg(lang.tr("rename"), t.text, 11.5, false));
+            if !segs.is_empty() {
+                lines.push(segs);
             }
-            _ => {
-                line.push(seg(op.to_string(), t.text_dim, 11.0, false));
-            }
-        }
-        if kind == "paste" || !line.is_empty() {
-            lines.push(line);
         }
     }
     lines
@@ -418,7 +445,6 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             };
             let position = data.get("position").and_then(Json::as_u64).unwrap_or(0) as usize;
             let total = data.get("total").and_then(Json::as_u64).unwrap_or(0) as usize;
-            let active_sheet = data.get("activeSheet").and_then(Json::as_str).unwrap_or("").to_string();
             let steps: Vec<Json> = data.get("steps").and_then(Json::as_array).cloned().unwrap_or_default();
             let counter = lang.tr_fill("Step {step} of {total}", &[("step", &position.to_string()), ("total", &total.to_string())]);
             ui.horizontal(|ui| {
@@ -440,6 +466,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             // undoing, the steps above the current one are the ones Redo can restore (shown dimmed).
             let mut row_ids: Vec<egui::Id> = Vec::new();
             let mut focused_at: Option<usize> = None;
+            let reveal_current = app.history_panel.reveal_current;
             egui::ScrollArea::vertical().id_salt("gridcraft_history_panel_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 let avail = ui.available_width().max(80.0);
                 for step in steps.iter().rev() {
@@ -448,7 +475,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                     let is_redo = (index as usize) > position;
                     let label = step.get("label").and_then(Json::as_str).unwrap_or("");
                     let ops: Vec<Json> = step.get("ops").and_then(Json::as_array).cloned().unwrap_or_default();
-                    let all_lines = op_lines(app, &t, &ops, &active_sheet, dark);
+                    let all_lines = op_lines(app, &t, &ops, dark);
                     let mut lines: Vec<Line> = all_lines.iter().take(MAX_LINES).cloned().collect();
                     let hidden = all_lines.len().saturating_sub(lines.len());
                     if hidden > 0 {
@@ -484,7 +511,20 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                     };
                     let id = ui.make_persistent_id(("gridcraft_history_row", index));
                     row_ids.push(id);
-                    let clicked = history_row(ui, avail, &header_line, &lines, is_current, is_redo, badge, &accessible, &hover_tip, id, dark);
+                    let clicked = history_row(
+                        ui,
+                        avail,
+                        &header_line,
+                        &lines,
+                        is_current,
+                        is_redo,
+                        badge,
+                        &accessible,
+                        &hover_tip,
+                        id,
+                        dark,
+                        reveal_current && is_current,
+                    );
                     if ui.memory(|m| m.has_focus(id)) {
                         focused_at = Some(row_ids.len() - 1);
                     }
@@ -511,6 +551,8 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 }
             }
         });
+    // The jump's reveal is done once the current row has been drawn.
+    app.history_panel.reveal_current = false;
     if close {
         app.history_panel.open = false;
     }
@@ -535,6 +577,7 @@ fn history_row(
     tooltip: &str,
     id: egui::Id,
     dark: bool,
+    reveal: bool,
 ) -> bool {
     let t = Tokens::get(ui.ctx());
     let text_w = (width - PAD_X * 2.0 - 4.0).max(24.0);
@@ -557,6 +600,10 @@ fn history_row(
     let height = PAD_Y * 2.0 + header_h + jobs.iter().skip(1).map(|g| LINE_GAP + g.size().y).sum::<f32>();
     let (rect, _) = ui.allocate_exact_size(vec2(width, height.max(24.0)), Sense::hover());
     let resp = ui.interact(rect, id, Sense::click());
+    if reveal {
+        // After a jump the history list scrolls the current row back into view ("visible focus").
+        resp.scroll_to_me(None);
+    }
     let hot = resp.hovered() || resp.has_focus();
     // Background: the current step is marked with the accent tint and a left accent bar; redo
     // steps are dimmed; hover/focus paints the hover tint.

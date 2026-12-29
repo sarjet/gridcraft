@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Operation History",
             [],
             None,
-            "{} → position, total, grouping, activeSheet, steps: [{index, label, state: current|done|redo, ops: [{op, ...}]}] (the undo/redo steps in chronological order, with what each changed)",
+            "{} → position, total, grouping, activeSheet, steps: [{index, label, state: current|done|redo, ops: [{item, op, sheet?, src?, dst?, A?, B?, ...}]}] (the undo/redo steps in chronological order with what each changed, ready for display templates: item is modify|format|forecolor|backcolor|clear|copy|cut|paste|delete|insert|add|rename; src/dst are display references, sheet-qualified when the op's sheet is not activeSheet and whole rows/columns as 1:1 or A:B; modify has cell, before/after {kind,text[,result]} and A/B old/new display text; format has range, count, style (English key) and A/B old/new style values; forecolor/backcolor have range, count and A/B #RRGGBB or null; clear/delete/insert have range; copy/cut name their range, paste has range, fromSheet/fromRange, cut and count; addSheet/deleteSheet name the sheet; renameSheet has from/to)",
             has_doc,
             history_steps
         ),

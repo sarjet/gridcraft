@@ -1,16 +1,23 @@
 //! `history.steps`: the active document's undo/redo steps in chronological order with what each
-//! step changed. A step's command hint (what the command was asked to do and returned) describes
-//! range edits directly (a paste's source, a clear's range, the lines a row/column edit touched);
-//! anything else is read from the two workbook snapshots the step sits between.
+//! step changed, in a template-ready shape. Every op names its display template `item`, the `sheet`
+//! it happened on, the display references `src`/`dst` (sheet-qualified when the sheet is not the
+//! active one) and the values `A`/`B` a template shows. A step's command hint (what the command was
+//! asked to do and returned) describes range edits directly (a paste's source and destination, a
+//! clear's range, the lines a row/column edit touched, sheet adds/deletes/renames); anything else is
+//! read from the two workbook snapshots the step sits between, itemising content changes (`modify`)
+//! and style changes (`format`, `forecolor`, `backcolor`).
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, split_areas, split_sheet};
-use gridcraft_model::{Cell, Workbook};
+use gridcraft_model::{BorderLine, BorderStyle, Cell, HAlign, PatternType, Sheet, Style, Theme, Underline, VAlign, VertAlign, Workbook};
 use serde_json::{Value as Json, json};
 
 use super::{parse_lines, u32_param};
 use crate::{DocState, HistoryHint, Session};
 
-/// Longest cell text kept in an op's before/after; longer text ends in an ellipsis.
+/// Longest cell text kept in an op's before/after and display strings; longer text ends in an ellipsis.
 const MAX_TEXT: usize = 200;
 
 /// Builds the `history.steps` result for the active document `d`.
@@ -30,11 +37,14 @@ pub(crate) fn steps(s: &Session, d: &DocState) -> Json {
         }
     };
     let base_state = if position == 0 { "current" } else { "done" };
+    // References are qualified against the active sheet now, also for older steps whose snapshots
+    // were taken while another sheet was active.
+    let active = d.wb.active().map(|sh| sh.name.clone()).unwrap_or_default();
     let mut steps = Vec::with_capacity(total + 1);
     steps.push(json!({"index": 0, "label": "Initial state", "state": base_state, "ops": []}));
     for i in 1..=total {
         let entry = if i <= position { &d.undo[i - 1] } else { &d.redo[total - i] };
-        let ops = step_ops(snapshot(i - 1), snapshot(i), &entry.label, entry.hint.as_ref());
+        let ops = step_ops(snapshot(i - 1), snapshot(i), &entry.label, entry.hint.as_ref(), &active);
         let state = if i == position {
             "current"
         } else if i < position {
@@ -48,35 +58,52 @@ pub(crate) fn steps(s: &Session, d: &DocState) -> Json {
         "position": position,
         "total": total,
         "grouping": s.in_group(d.uid),
-        "activeSheet": d.wb.active().map(|sh| sh.name.clone()).unwrap_or_default(),
+        "activeSheet": active,
         "steps": steps,
     })
 }
 
-fn step_ops(before: &Workbook, after: &Workbook, label: &str, hint: Option<&HistoryHint>) -> Vec<Json> {
+fn step_ops(before: &Workbook, after: &Workbook, label: &str, hint: Option<&HistoryHint>, active: &str) -> Vec<Json> {
     if let Some(hint) = hint
-        && let Some(ops) = hinted_ops(before, hint)
+        && let Some(ops) = hinted_ops(before, hint, active)
     {
         return ops;
     }
-    let ops = diff_ops(before, after);
+    let ops = diff_ops(before, after, active);
     // Group steps carry no hint: recognise a group's own label for the edits it describes.
-    if hint.is_none() { labeled_ops(label, ops) } else { ops }
+    if hint.is_none() { labeled_ops(label, ops, active) } else { ops }
+}
+
+// ---------------------------------------------------------------- display references
+
+/// A cell or range reference as a history template shows it: prefixed with its sheet when that
+/// sheet is not `active`. A sheet name with whitespace or `!`, `'`, `[`, `]` is quoted, its own
+/// quotes doubled; every area of a comma-separated range gets the prefix.
+fn sheet_ref(active: &str, sheet: &str, text: &str) -> String {
+    if sheet.is_empty() || sheet == active {
+        return text.to_string();
+    }
+    let prefix = if sheet.chars().any(|c| c.is_whitespace() || matches!(c, '!' | '\'' | '[' | ']')) {
+        format!("'{}'!", sheet.replace('\'', "''"))
+    } else {
+        format!("{sheet}!")
+    };
+    text.split(',').map(|part| format!("{prefix}{}", part.trim())).collect::<Vec<_>>().join(",")
 }
 
 // ---------------------------------------------------------------- hint-driven ops
 
-fn hinted_ops(before: &Workbook, h: &HistoryHint) -> Option<Vec<Json>> {
+fn hinted_ops(before: &Workbook, h: &HistoryHint, active: &str) -> Option<Vec<Json>> {
     match h.command.as_str() {
-        "home.deleteRows" => line_op(before, h, true, false).map(|op| vec![op]),
-        "home.deleteColumns" => line_op(before, h, false, false).map(|op| vec![op]),
-        "home.insertRows" => line_op(before, h, true, true).map(|op| vec![op]),
-        "home.insertColumns" => line_op(before, h, false, true).map(|op| vec![op]),
+        "home.deleteRows" => line_op(before, h, true, false, active).map(|op| vec![op]),
+        "home.deleteColumns" => line_op(before, h, false, false, active).map(|op| vec![op]),
+        "home.insertRows" => line_op(before, h, true, true, active).map(|op| vec![op]),
+        "home.insertColumns" => line_op(before, h, false, true, active).map(|op| vec![op]),
         "edit.clearContents" | "edit.clearAll" | "edit.clearFormats" | "edit.clearComments" | "edit.clearHyperlinks" => {
-            clear_op(before, h).map(|op| vec![op])
+            clear_op(before, h, active).map(|op| vec![op])
         }
-        "edit.paste" => paste_ops(before, h),
-        "range.move" => move_ops(before, h),
+        "edit.paste" => paste_ops(before, h, active),
+        "range.move" => move_ops(before, h, active),
         _ => None,
     }
 }
@@ -108,14 +135,14 @@ fn area(selection: &str, last: bool) -> Option<RangeRef> {
     RangeRef::parse(pick.trim())
 }
 
-fn line_op(before: &Workbook, h: &HistoryHint, rows: bool, insert: bool) -> Option<Json> {
+fn line_op(before: &Workbook, h: &HistoryHint, rows: bool, insert: bool, active: &str) -> Option<Json> {
     let p = &h.params;
     let sheet = sheet_index(before, p)?;
     let name = &before.sheet(sheet)?.name;
     let key = if rows { "rows" } else { "cols" };
     let lines = p.get(key).and_then(Json::as_str).or_else(|| p.get("range").and_then(Json::as_str));
     let count = u32_param(p, "count");
-    let (op, range) = if insert {
+    let (item, op, range) = if insert {
         // `cmd::sheet::lines`: the lines named, else the selection's current area; `count` rows
         // or columns go in from the first line.
         let r = match lines {
@@ -126,12 +153,13 @@ fn line_op(before: &Workbook, h: &HistoryHint, rows: bool, insert: bool) -> Opti
         let count = count.unwrap_or(end.saturating_sub(at).saturating_add(1)).max(1);
         let last = at.saturating_add(count.saturating_sub(1));
         let op = if rows { "insertRows" } else { "insertColumns" };
-        (op, if rows { RangeRef::rows(at, last) } else { RangeRef::cols(at, last) }.a1())
+        ("insert", op, if rows { RangeRef::rows(at, last) } else { RangeRef::cols(at, last) }.a1())
     } else {
         let op = if rows { "deleteRows" } else { "deleteColumns" };
-        (op, deleted_lines(lines, &h.selection, rows, count)?)
+        ("delete", op, deleted_lines(lines, &h.selection, rows, count)?)
     };
-    Some(json!({"op": op, "sheet": name, "range": range}))
+    let display = sheet_ref(active, name, &range);
+    Some(json!({"item": item, "op": op, "sheet": name, "range": range, "src": display, "dst": display}))
 }
 
 /// The line ranges a row/column delete names, as `cmd::sheet::delete_areas` merges them: `count`
@@ -177,7 +205,7 @@ fn deleted_lines(lines: Option<&str>, selection: &str, rows: bool, count: Option
     Some(merged.into_iter().map(|(a, b)| if rows { RangeRef::rows(a, b) } else { RangeRef::cols(a, b) }.a1()).collect::<Vec<_>>().join(","))
 }
 
-fn clear_op(before: &Workbook, h: &HistoryHint) -> Option<Json> {
+fn clear_op(before: &Workbook, h: &HistoryHint, active: &str) -> Option<Json> {
     let p = &h.params;
     let sheet = sheet_index(before, p)?;
     let name = &before.sheet(sheet)?.name;
@@ -189,10 +217,17 @@ fn clear_op(before: &Workbook, h: &HistoryHint) -> Option<Json> {
     };
     let first = split_areas(body).into_iter().next()?;
     let range = RangeRef::parse(first.trim())?;
-    Some(json!({"op": "clear", "sheet": name, "range": range.a1()}))
+    Some(clear_json(active, name, range))
 }
 
-fn paste_ops(before: &Workbook, h: &HistoryHint) -> Option<Vec<Json>> {
+/// The clear op over a range (used by the hint-driven clears and the group-label fallback).
+fn clear_json(active: &str, sheet: &str, range: RangeRef) -> Json {
+    let range = range.a1();
+    let display = sheet_ref(active, sheet, &range);
+    json!({"item": "clear", "op": "clear", "sheet": sheet, "range": range, "src": display, "dst": display})
+}
+
+fn paste_ops(before: &Workbook, h: &HistoryHint, active: &str) -> Option<Vec<Json>> {
     let p = &h.params;
     let sheet = sheet_index(before, p)?;
     let name = &before.sheet(sheet)?.name;
@@ -204,7 +239,7 @@ fn paste_ops(before: &Workbook, h: &HistoryHint) -> Option<Vec<Json>> {
     };
     let dest = RangeRef::parse(split_areas(&dest_text).into_iter().next()?.trim())?;
     // Source fields: the clipboard when the command began, or the cut's own origin. A text paste
-    // (which answers `{rows, cols}` and ignores the clipboard) omits them.
+    // (which answers `{rows, cols}` and ignores the clipboard) has no source.
     let (mut from_sheet, mut from_range, mut cut) = match (pasted, &h.clipboard) {
         (Some(_), Some((s, r, c))) => (Some(s.clone()), Some(r.clone()), *c),
         _ => (None, None, false),
@@ -217,8 +252,26 @@ fn paste_ops(before: &Workbook, h: &HistoryHint) -> Option<Vec<Json>> {
         from_range = Some(range.clone());
         cut = true;
     }
+    let dest_a1 = dest.a1();
+    let dest_ref = sheet_ref(active, name, &dest_a1);
+    let src_ref = match (&from_sheet, &from_range) {
+        (Some(fs), Some(fr)) => sheet_ref(active, fs, fr),
+        _ => String::new(),
+    };
     let count = paste_count(dest, from_range.as_deref().and_then(RangeRef::parse));
-    let mut op = json!({"op": "paste", "sheet": name, "range": dest.a1(), "cut": cut});
+    let mut ops = Vec::new();
+    if let (Some(fs), Some(fr)) = (&from_sheet, &from_range) {
+        // A copy or cut is its own op: the pasted op names only its destination.
+        let item = if cut { "cut" } else { "copy" };
+        ops.push(json!({
+            "item": item, "op": item, "sheet": fs, "range": fr,
+            "src": src_ref, "dst": src_ref,
+        }));
+    }
+    let mut op = json!({
+        "item": "paste", "op": "paste", "sheet": name, "range": dest_a1,
+        "src": src_ref, "dst": dest_ref, "cut": cut,
+    });
     if let Some(s) = from_sheet {
         op["fromSheet"] = Json::String(s);
     }
@@ -228,7 +281,8 @@ fn paste_ops(before: &Workbook, h: &HistoryHint) -> Option<Vec<Json>> {
     if let Some(n) = count {
         op["count"] = json!(n);
     }
-    Some(vec![op])
+    ops.push(op);
+    Some(ops)
 }
 
 /// The destination range of a text paste (`edit.paste` with `text`): `at` (or the selection's
@@ -259,7 +313,7 @@ fn paste_count(dest: RangeRef, source: Option<RangeRef>) -> Option<u64> {
     }
 }
 
-fn move_ops(before: &Workbook, h: &HistoryHint) -> Option<Vec<Json>> {
+fn move_ops(before: &Workbook, h: &HistoryHint, active: &str) -> Option<Vec<Json>> {
     let p = &h.params;
     let sheet = sheet_index(before, p)?;
     let name = &before.sheet(sheet)?.name;
@@ -269,64 +323,105 @@ fn move_ops(before: &Workbook, h: &HistoryHint) -> Option<Vec<Json>> {
     };
     let dest_text = h.result.get("pasted").and_then(Json::as_str)?;
     let dest = RangeRef::parse(split_areas(dest_text).into_iter().next()?.trim())?;
+    let src_a1 = src.a1();
+    let dest_a1 = dest.a1();
+    let src_ref = sheet_ref(active, name, &src_a1);
+    let dest_ref = sheet_ref(active, name, &dest_a1);
     let count = paste_count(dest, Some(src));
-    let mut paste = json!({"op": "paste", "sheet": name, "range": dest.a1(), "fromSheet": name, "fromRange": src.a1(), "cut": true});
+    let mut paste = json!({
+        "item": "paste", "op": "paste", "sheet": name, "range": dest_a1,
+        "src": src_ref, "dst": dest_ref, "fromSheet": name, "fromRange": src_a1, "cut": true,
+    });
     if let Some(n) = count {
         paste["count"] = json!(n);
     }
-    Some(vec![json!({"op": "cut", "sheet": name, "range": src.a1()}), paste])
+    Some(vec![json!({"item": "cut", "op": "cut", "sheet": name, "range": src_a1, "src": src_ref, "dst": src_ref}), paste])
 }
 
 // ---------------------------------------------------------------- snapshot diff
 
-/// The ops read from the snapshots: sheet renames/adds/removes and cell content and format changes.
-fn diff_ops(before: &Workbook, after: &Workbook) -> Vec<Json> {
+/// The ops read from the snapshots: sheet renames/adds/removes and cell content and style changes.
+fn diff_ops(before: &Workbook, after: &Workbook, active: &str) -> Vec<Json> {
     let (pairs, added, removed) = pair_sheets(before, after);
     let mut ops = Vec::new();
     for (bi, ai) in pairs {
         let (Some(b), Some(a)) = (before.sheet(bi), after.sheet(ai)) else { continue };
         if b.name != a.name {
-            ops.push(json!({"op": "renameSheet", "from": b.name, "to": a.name}));
+            ops.push(json!({
+                "item": "rename", "op": "renameSheet",
+                "from": b.name, "to": a.name, "src": b.name, "dst": a.name,
+            }));
         }
         if std::ptr::eq(b, a) {
             continue;
         }
-        let mut positions = b.cells.diff(&a.cells);
-        positions.sort_unstable();
-        let mut cells = Vec::new();
-        let mut formats = Vec::new();
-        for c in positions {
-            let (cb, ca) = (content(b.cell(c)), content(a.cell(c)));
-            if !same_content(&cb, &ca) {
-                cells.push(json!({
-                    "op": "cell",
-                    "sheet": a.name,
-                    "cell": c.a1(),
-                    "before": content_json(&cb),
-                    "after": content_json(&ca),
-                }));
-            } else if style(b.cell(c)) != style(a.cell(c)) {
-                formats.push(c);
-            }
-        }
-        ops.append(&mut cells);
-        if !formats.is_empty()
-            && let Some(range) = bounding(&formats)
-        {
-            ops.push(json!({"op": "format", "sheet": a.name, "range": range.a1(), "count": formats.len()}));
-        }
+        diff_sheet(before, b, after, a, active, &mut ops);
     }
     for &ai in &added {
         if let Some(sh) = after.sheet(ai) {
-            ops.push(json!({"op": "addSheet", "sheet": sh.name}));
+            ops.push(json!({"item": "add", "op": "addSheet", "sheet": sh.name, "src": sh.name, "dst": sh.name}));
         }
     }
     for &bi in &removed {
         if let Some(sh) = before.sheet(bi) {
-            ops.push(json!({"op": "deleteSheet", "sheet": sh.name}));
+            ops.push(json!({"item": "delete", "op": "deleteSheet", "sheet": sh.name, "src": sh.name, "dst": sh.name}));
         }
     }
     ops
+}
+
+/// One paired sheet's diff: content changes per cell in row-major order, then grouped style
+/// changes (`format`), font colours (`forecolor`) and fill colours (`backcolor`).
+fn diff_sheet(before: &Workbook, b: &Sheet, after: &Workbook, a: &Sheet, active: &str, ops: &mut Vec<Json>) {
+    let mut positions = b.cells.diff(&a.cells);
+    positions.sort_unstable();
+    let mut formats = FormatGroups::default();
+    let mut fg = ColorGroups::default();
+    let mut bg = ColorGroups::default();
+    for c in positions {
+        let (cb, ca) = (content(b.cell(c)), content(a.cell(c)));
+        if !same_content(&cb, &ca) {
+            ops.push(modify_op(&a.name, c, &cb, &ca, active));
+        }
+        let (old_sid, new_sid) = (style(b.cell(c)), style(a.cell(c)));
+        if old_sid == new_sid {
+            continue;
+        }
+        let old = before.styles.get(old_sid);
+        let new = after.styles.get(new_sid);
+        for change in style_changes(before, old, after, new) {
+            formats.add(c, change);
+        }
+        let old_fg = old.font.color.hex(&before.theme);
+        let new_fg = new.font.color.hex(&after.theme);
+        if old_fg != new_fg {
+            fg.add(c, old_fg, new_fg);
+        }
+        let old_bg = solid_fill(old, &before.theme);
+        let new_bg = solid_fill(new, &after.theme);
+        if old_bg != new_bg {
+            bg.add(c, old_bg, new_bg);
+        }
+    }
+    ops.extend(formats.ops(&a.name, active));
+    ops.extend(fg.ops("forecolor", &a.name, active));
+    ops.extend(bg.ops("backcolor", &a.name, active));
+}
+
+/// A cell content change: the old and new display strings beside the automation content shape.
+fn modify_op(sheet: &str, at: CellRef, before: &Content, after: &Content, active: &str) -> Json {
+    let cell = at.a1();
+    let display = sheet_ref(active, sheet, &cell);
+    json!({
+        "item": "modify", "op": "cell", "sheet": sheet, "cell": cell,
+        "src": display, "dst": display, "A": display_text(before), "B": display_text(after),
+        "before": content_json(before), "after": content_json(after),
+    })
+}
+
+/// A fill's colour for the history: the solid foreground, or nothing when the fill isn't solid.
+fn solid_fill(s: &Style, theme: &Theme) -> Option<String> {
+    if s.fill.pattern == PatternType::Solid { s.fill.fg.hex(theme) } else { None }
 }
 
 /// Pairs the sheets of two snapshots: same identity (renames, moves), then same name, then the
@@ -365,10 +460,6 @@ fn pair_sheets(before: &Workbook, after: &Workbook) -> (Vec<(usize, usize)>, Vec
     let added = (0..na).filter(|&ai| !a_used[ai]).collect();
     let removed = (0..nb).filter(|&bi| !b_used[bi]).collect();
     (pairs, added, removed)
-}
-
-fn bounding(cells: &[CellRef]) -> Option<RangeRef> {
-    cells.iter().copied().map(RangeRef::cell).reduce(|a, b| a.union(&b))
 }
 
 fn style(cell: Option<&Cell>) -> gridcraft_model::StyleId {
@@ -425,6 +516,20 @@ fn same_content(a: &Content, b: &Content) -> bool {
     }
 }
 
+/// The `A`/`B` display string of a content: `(empty)`, text as written (capped), numbers as
+/// shown, TRUE/FALSE, the error code, `=` formulas and Python code.
+fn display_text(c: &Content) -> String {
+    match c {
+        Content::Empty => "(empty)".to_string(),
+        Content::Number(n) => capped(&Value::Number(*n).display()),
+        Content::Text(t) => capped(t),
+        Content::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+        Content::Error(e) => (*e).to_string(),
+        Content::Formula { text, .. } => capped(&format!("={text}")),
+        Content::Python { code, .. } => capped(code),
+    }
+}
+
 fn content_json(c: &Content) -> Json {
     match c {
         Content::Empty => json!({"kind": "empty", "text": ""}),
@@ -454,38 +559,344 @@ fn capped(s: &str) -> String {
     }
 }
 
+// ---------------------------------------------------------------- style diffs
+
+/// The fixed order of style keys in `format` ops.
+const STYLE_ORDER: [&str; 27] = [
+    "Font Size",
+    "Font",
+    "Bold",
+    "Italic",
+    "Strikethrough",
+    "Wrap Text",
+    "Shrink to Fit",
+    "Underline",
+    "Font Position",
+    "Number Format",
+    "Horizontal Alignment",
+    "Vertical Alignment",
+    "Indent",
+    "Text Rotation",
+    "Border Left",
+    "Border Right",
+    "Border Top",
+    "Border Bottom",
+    "Diagonal Down",
+    "Diagonal Up",
+    "Border Left Color",
+    "Border Right Color",
+    "Border Top Color",
+    "Border Bottom Color",
+    "Diagonal Down Color",
+    "Diagonal Up Color",
+    "Fill Pattern",
+];
+
+fn style_order(key: &str) -> usize {
+    STYLE_ORDER.iter().position(|k| *k == key).unwrap_or(usize::MAX)
+}
+
+/// One changed style property of one cell: the style key and its old and new display values.
+struct StyleChange {
+    key: &'static str,
+    a: String,
+    b: String,
+}
+
+fn push_change(out: &mut Vec<StyleChange>, key: &'static str, a: impl Into<String>, b: impl Into<String>) {
+    out.push(StyleChange { key, a: a.into(), b: b.into() });
+}
+
+fn on_off(v: bool) -> &'static str {
+    if v { "On" } else { "Off" }
+}
+
+fn font_size_text(size: f32) -> String {
+    if size.fract().abs() < 1e-6 { format!("{}pt", size.round() as i32) } else { format!("{size}pt") }
+}
+
+fn underline_name(u: Underline) -> &'static str {
+    match u {
+        Underline::None => "None",
+        Underline::Single => "Single",
+        Underline::Double => "Double",
+        Underline::SingleAccounting => "Single Accounting",
+        Underline::DoubleAccounting => "Double Accounting",
+    }
+}
+
+fn vert_align_name(v: VertAlign) -> &'static str {
+    match v {
+        VertAlign::Baseline => "Baseline",
+        VertAlign::Superscript => "Superscript",
+        VertAlign::Subscript => "Subscript",
+    }
+}
+
+fn h_align_name(h: HAlign) -> &'static str {
+    match h {
+        HAlign::General => "General",
+        HAlign::Left => "Left",
+        HAlign::Center => "Center",
+        HAlign::Right => "Right",
+        HAlign::Fill => "Fill",
+        HAlign::Justify => "Justify",
+        HAlign::CenterAcross => "Center Across",
+        HAlign::Distributed => "Distributed",
+    }
+}
+
+fn v_align_name(v: VAlign) -> &'static str {
+    match v {
+        VAlign::Top => "Top",
+        VAlign::Center => "Center",
+        VAlign::Bottom => "Bottom",
+        VAlign::Justify => "Justify",
+        VAlign::Distributed => "Distributed",
+    }
+}
+
+fn border_style_name(s: BorderStyle) -> &'static str {
+    match s {
+        BorderStyle::None => "None",
+        BorderStyle::Thin => "Thin",
+        BorderStyle::Medium => "Medium",
+        BorderStyle::Thick => "Thick",
+        BorderStyle::Dashed => "Dashed",
+        BorderStyle::Dotted => "Dotted",
+        BorderStyle::Double => "Double",
+        BorderStyle::Hair => "Hair",
+        BorderStyle::MediumDashed => "Medium Dashed",
+        BorderStyle::DashDot => "Dash Dot",
+        BorderStyle::MediumDashDot => "Medium Dash Dot",
+        BorderStyle::DashDotDot => "Dash Dot Dot",
+        BorderStyle::MediumDashDotDot => "Medium Dash Dot Dash Dot",
+        BorderStyle::SlantDashDot => "Slant Dash Dot",
+    }
+}
+
+fn rotation_text(rotation: i16) -> String {
+    if rotation == 255 { "Vertical".to_string() } else { format!("{rotation}°") }
+}
+
+/// The style properties other than colours that changed between two styles, in `STYLE_ORDER`.
+fn style_changes(before: &Workbook, old: &Style, after: &Workbook, new: &Style) -> Vec<StyleChange> {
+    let mut out = Vec::new();
+    push_font_changes(old, new, &mut out);
+    push_alignment_changes(old, new, &mut out);
+    push_border_changes(before, old, after, new, &mut out);
+    push_fill_changes(old, new, &mut out);
+    out
+}
+
+fn push_font_changes(old: &Style, new: &Style, out: &mut Vec<StyleChange>) {
+    if old.font.size != new.font.size {
+        push_change(out, "Font Size", font_size_text(old.font.size), font_size_text(new.font.size));
+    }
+    if old.font.name != new.font.name {
+        push_change(out, "Font", old.font.name.clone(), new.font.name.clone());
+    }
+    if old.font.bold != new.font.bold {
+        push_change(out, "Bold", on_off(old.font.bold), on_off(new.font.bold));
+    }
+    if old.font.italic != new.font.italic {
+        push_change(out, "Italic", on_off(old.font.italic), on_off(new.font.italic));
+    }
+    if old.font.strike != new.font.strike {
+        push_change(out, "Strikethrough", on_off(old.font.strike), on_off(new.font.strike));
+    }
+    if old.font.underline != new.font.underline {
+        push_change(out, "Underline", underline_name(old.font.underline), underline_name(new.font.underline));
+    }
+    if old.font.vert != new.font.vert {
+        push_change(out, "Font Position", vert_align_name(old.font.vert), vert_align_name(new.font.vert));
+    }
+}
+
+fn push_alignment_changes(old: &Style, new: &Style, out: &mut Vec<StyleChange>) {
+    if old.align.wrap != new.align.wrap {
+        push_change(out, "Wrap Text", on_off(old.align.wrap), on_off(new.align.wrap));
+    }
+    if old.align.shrink != new.align.shrink {
+        push_change(out, "Shrink to Fit", on_off(old.align.shrink), on_off(new.align.shrink));
+    }
+    if old.num_fmt.as_str() != new.num_fmt.as_str() {
+        push_change(out, "Number Format", old.num_fmt.as_str(), new.num_fmt.as_str());
+    }
+    if old.align.h != new.align.h {
+        push_change(out, "Horizontal Alignment", h_align_name(old.align.h), h_align_name(new.align.h));
+    }
+    if old.align.v != new.align.v {
+        push_change(out, "Vertical Alignment", v_align_name(old.align.v), v_align_name(new.align.v));
+    }
+    if old.align.indent != new.align.indent {
+        push_change(out, "Indent", old.align.indent.to_string(), new.align.indent.to_string());
+    }
+    if old.align.rotation != new.align.rotation {
+        push_change(out, "Text Rotation", rotation_text(old.align.rotation), rotation_text(new.align.rotation));
+    }
+}
+
+fn push_border_changes(before: &Workbook, old: &Style, after: &Workbook, new: &Style, out: &mut Vec<StyleChange>) {
+    let sides: [(&str, &str, BorderLine, BorderLine); 6] = [
+        ("Border Left", "Border Left Color", old.borders.left, new.borders.left),
+        ("Border Right", "Border Right Color", old.borders.right, new.borders.right),
+        ("Border Top", "Border Top Color", old.borders.top, new.borders.top),
+        ("Border Bottom", "Border Bottom Color", old.borders.bottom, new.borders.bottom),
+        ("Diagonal Down", "Diagonal Down Color", old.borders.diag_down, new.borders.diag_down),
+        ("Diagonal Up", "Diagonal Up Color", old.borders.diag_up, new.borders.diag_up),
+    ];
+    for (style_key, color_key, o, n) in sides {
+        if o.style != n.style {
+            push_change(out, style_key, border_style_name(o.style), border_style_name(n.style));
+        } else {
+            let a = o.color.hex(&before.theme).unwrap_or_else(|| "Automatic".to_string());
+            let b = n.color.hex(&after.theme).unwrap_or_else(|| "Automatic".to_string());
+            if a != b {
+                push_change(out, color_key, a, b);
+            }
+        }
+    }
+}
+
+fn push_fill_changes(old: &Style, new: &Style, out: &mut Vec<StyleChange>) {
+    let shown = |p: PatternType| !matches!(p, PatternType::None | PatternType::Solid);
+    if old.fill.pattern != new.fill.pattern && shown(old.fill.pattern) && shown(new.fill.pattern) {
+        push_change(out, "Fill Pattern", format!("{:?}", old.fill.pattern), format!("{:?}", new.fill.pattern));
+    }
+}
+
+/// Changed cells with the same `(style key, A, B)` on one sheet: one `format` op over their
+/// bounding range, counted by cells.
+struct FormatGroup {
+    order: usize,
+    key: &'static str,
+    a: String,
+    b: String,
+    first: CellRef,
+    bounds: RangeRef,
+    count: u64,
+}
+
+#[derive(Default)]
+struct FormatGroups {
+    groups: Vec<FormatGroup>,
+    index: HashMap<(&'static str, String, String), usize>,
+}
+
+impl FormatGroups {
+    fn add(&mut self, at: CellRef, change: StyleChange) {
+        match self.index.entry((change.key, change.a.clone(), change.b.clone())) {
+            Entry::Occupied(e) => {
+                let g = &mut self.groups[*e.get()];
+                g.bounds = g.bounds.union(&RangeRef::cell(at));
+                g.count += 1;
+            }
+            Entry::Vacant(e) => {
+                let i = self.groups.len();
+                e.insert(i);
+                self.groups.push(FormatGroup {
+                    order: style_order(change.key),
+                    key: change.key,
+                    a: change.a,
+                    b: change.b,
+                    first: at,
+                    bounds: RangeRef::cell(at),
+                    count: 1,
+                });
+            }
+        }
+    }
+
+    /// The `format` ops: fixed style order first, then each key's groups by first cell row-major.
+    fn ops(&mut self, sheet: &str, active: &str) -> Vec<Json> {
+        self.groups.sort_by_key(|g| (g.order, g.first));
+        self.groups
+            .iter()
+            .map(|g| {
+                let range = g.bounds.a1();
+                let display = sheet_ref(active, sheet, &range);
+                json!({
+                    "item": "format", "op": "format", "sheet": sheet, "range": range,
+                    "src": display, "dst": display, "count": g.count, "style": g.key, "A": g.a, "B": g.b,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Changed cells with the same old and new colour on one sheet: one `forecolor` or `backcolor` op
+/// over their bounding range, counted by cells.
+struct ColorGroup {
+    a: Option<String>,
+    b: Option<String>,
+    first: CellRef,
+    bounds: RangeRef,
+    count: u64,
+}
+
+#[derive(Default)]
+struct ColorGroups {
+    groups: Vec<ColorGroup>,
+    index: HashMap<(Option<String>, Option<String>), usize>,
+}
+
+impl ColorGroups {
+    fn add(&mut self, at: CellRef, a: Option<String>, b: Option<String>) {
+        match self.index.entry((a.clone(), b.clone())) {
+            Entry::Occupied(e) => {
+                let g = &mut self.groups[*e.get()];
+                g.bounds = g.bounds.union(&RangeRef::cell(at));
+                g.count += 1;
+            }
+            Entry::Vacant(e) => {
+                let i = self.groups.len();
+                e.insert(i);
+                self.groups.push(ColorGroup { a, b, first: at, bounds: RangeRef::cell(at), count: 1 });
+            }
+        }
+    }
+
+    /// The colour ops (`item` is `forecolor` or `backcolor`), ordered by first cell row-major.
+    fn ops(&mut self, item: &'static str, sheet: &str, active: &str) -> Vec<Json> {
+        self.groups.sort_by_key(|g| g.first);
+        self.groups
+            .iter()
+            .map(|g| {
+                let range = g.bounds.a1();
+                let display = sheet_ref(active, sheet, &range);
+                json!({
+                    "item": item, "op": item, "sheet": sheet, "range": range,
+                    "src": display, "dst": display, "count": g.count, "A": g.a, "B": g.b,
+                })
+            })
+            .collect()
+    }
+}
+
 // ---------------------------------------------------------------- group label fallback
 
 /// Recognises a group label whose step is a clear, mapping the diff's changed cells to one clear
 /// op over their bounding range (an undo group's steps carry no hint).
-fn labeled_ops(label: &str, ops: Vec<Json>) -> Vec<Json> {
+fn labeled_ops(label: &str, ops: Vec<Json>, active: &str) -> Vec<Json> {
     match label {
-        "Clear Contents" | "Delete" => clear_like(ops, false),
-        "Clear All" => clear_like(ops, true),
-        "Clear Formats" => ops
-            .into_iter()
-            .map(|op| {
-                if op.get("op").and_then(Json::as_str) == Some("format") {
-                    json!({
-                        "op": "clear",
-                        "sheet": op.get("sheet").cloned().unwrap_or(Json::Null),
-                        "range": op.get("range").cloned().unwrap_or(Json::Null),
-                    })
-                } else {
-                    op
-                }
-            })
-            .collect(),
+        "Clear Contents" | "Delete" => clear_like(ops, false, active),
+        "Clear All" => clear_like(ops, true, active),
+        "Clear Formats" => clear_formats_like(ops, active),
         _ => ops,
     }
 }
 
-/// Replaces the cleared cell ops (and, for Clear All, the format ops) of one sheet with a clear op
+fn is_style_op(op: &Json) -> bool {
+    matches!(op.get("op").and_then(Json::as_str), Some("format" | "forecolor" | "backcolor"))
+}
+
+/// Replaces the cleared cell ops (and, for Clear All, the style ops) of one sheet with a clear op
 /// over their bounding range. Falls back to the diff ops when the step isn't a pure clear of one
 /// sheet.
-fn clear_like(ops: Vec<Json>, with_formats: bool) -> Vec<Json> {
+fn clear_like(ops: Vec<Json>, with_formats: bool, active: &str) -> Vec<Json> {
     let is_cell = |op: &Json| op.get("op").and_then(Json::as_str) == Some("cell");
-    let is_format = |op: &Json| op.get("op").and_then(Json::as_str) == Some("format");
+    let covered = |op: &Json| is_cell(op) || (with_formats && is_style_op(op));
     let all_empty = ops.iter().filter(|op| is_cell(op)).all(|op| op["after"].get("kind").and_then(Json::as_str) == Some("empty"));
     if !all_empty || !ops.iter().any(is_cell) {
         return ops;
@@ -493,30 +904,62 @@ fn clear_like(ops: Vec<Json>, with_formats: bool) -> Vec<Json> {
     let Some(sheet) = ops.iter().find(|op| is_cell(op)).and_then(|op| op.get("sheet").and_then(Json::as_str)).map(str::to_string) else {
         return ops;
     };
-    let covered = |op: &Json| is_cell(op) || (with_formats && is_format(op));
     if !ops.iter().filter(|op| covered(op)).all(|op| op.get("sheet").and_then(Json::as_str) == Some(sheet.as_str())) {
         return ops;
     }
     let bounds = ops
         .iter()
         .filter(|op| covered(op))
-        .filter_map(|op| {
+        .map(|op| {
             if is_cell(op) {
                 op.get("cell").and_then(Json::as_str).and_then(CellRef::parse).map(RangeRef::cell)
             } else {
                 op.get("range").and_then(Json::as_str).and_then(RangeRef::parse)
             }
         })
-        .reduce(|a, b| a.union(&b));
+        .collect::<Option<Vec<_>>>()
+        .and_then(|ranges| ranges.into_iter().reduce(|a, b| a.union(&b)));
     let Some(bounds) = bounds else { return ops };
-    let mut out = vec![json!({"op": "clear", "sheet": sheet, "range": bounds.a1()})];
+    let mut out = vec![clear_json(active, &sheet, bounds)];
     out.extend(ops.into_iter().filter(|op| !covered(op)));
+    out
+}
+
+/// Replaces a Clear Formats group's style ops with one clear op per sheet over their bounding
+/// range; any other op is kept.
+fn clear_formats_like(ops: Vec<Json>, active: &str) -> Vec<Json> {
+    let mut bounds: Vec<(String, RangeRef)> = Vec::new();
+    for op in ops.iter().filter(|op| is_style_op(op)) {
+        let sheet = op.get("sheet").and_then(Json::as_str);
+        let range = op.get("range").and_then(Json::as_str).and_then(RangeRef::parse);
+        let (Some(sheet), Some(range)) = (sheet, range) else { return ops };
+        match bounds.iter_mut().find(|(s, _)| s == sheet) {
+            Some((_, r)) => *r = r.union(&range),
+            None => bounds.push((sheet.to_string(), range)),
+        }
+    }
+    let mut emitted: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for op in ops {
+        if !is_style_op(&op) {
+            out.push(op);
+            continue;
+        }
+        let Some(sheet) = op.get("sheet").and_then(Json::as_str).map(str::to_string) else { continue };
+        if emitted.contains(&sheet) {
+            continue;
+        }
+        let Some((_, range)) = bounds.iter().find(|(s, _)| *s == sheet) else { continue };
+        out.push(clear_json(active, &sheet, *range));
+        emitted.push(sheet);
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gridcraft_model::{Color, Theme};
 
     fn session() -> Session {
         let mut s = Session::new();
@@ -530,6 +973,27 @@ mod tests {
 
     fn step_ops(s: &mut Session, step: usize) -> Vec<Json> {
         history(s)["steps"][step]["ops"].as_array().cloned().unwrap_or_default()
+    }
+
+    /// A `format` op on the active sheet (no sheet prefix).
+    fn format_op(sheet: &str, range: &str, style: &str, a: &str, b: &str) -> Json {
+        json!({
+            "item": "format", "op": "format", "sheet": sheet, "range": range,
+            "src": range, "dst": range, "count": 1, "style": style, "A": a, "B": b,
+        })
+    }
+
+    /// A `forecolor`/`backcolor` op on the active sheet (no sheet prefix).
+    fn color_op(item: &str, sheet: &str, range: &str, count: u64, a: Option<&str>, b: Option<&str>) -> Json {
+        json!({
+            "item": item, "op": item, "sheet": sheet, "range": range,
+            "src": range, "dst": range, "count": count, "A": a, "B": b,
+        })
+    }
+
+    /// A `clear` op on the active sheet (no sheet prefix).
+    fn clear_op(sheet: &str, range: &str) -> Json {
+        json!({"item": "clear", "op": "clear", "sheet": sheet, "range": range, "src": range, "dst": range})
     }
 
     #[test]
@@ -549,7 +1013,8 @@ mod tests {
         assert_eq!(
             steps[1]["ops"],
             json!([{
-                "op": "cell", "sheet": "Sheet1", "cell": "A1",
+                "item": "modify", "op": "cell", "sheet": "Sheet1", "cell": "A1",
+                "src": "A1", "dst": "A1", "A": "(empty)", "B": "abc",
                 "before": {"kind": "empty", "text": ""},
                 "after": {"kind": "text", "text": "abc"}
             }])
@@ -558,7 +1023,8 @@ mod tests {
         assert_eq!(
             steps[2]["ops"],
             json!([{
-                "op": "cell", "sheet": "Sheet1", "cell": "A1",
+                "item": "modify", "op": "cell", "sheet": "Sheet1", "cell": "A1",
+                "src": "A1", "dst": "A1", "A": "abc", "B": "dddddasdf",
                 "before": {"kind": "text", "text": "abc"},
                 "after": {"kind": "text", "text": "dddddasdf"}
             }])
@@ -576,7 +1042,8 @@ mod tests {
         assert_eq!(
             steps[2]["ops"],
             json!([{
-                "op": "cell", "sheet": "Sheet1", "cell": "A1",
+                "item": "modify", "op": "cell", "sheet": "Sheet1", "cell": "A1",
+                "src": "A1", "dst": "A1", "A": "abc", "B": "dddddasdf",
                 "before": {"kind": "text", "text": "abc"},
                 "after": {"kind": "text", "text": "dddddasdf"}
             }])
@@ -589,7 +1056,7 @@ mod tests {
         s.execute("range.setValues", json!({"range": "A1:B2", "values": [[1, 2], [3, 4]]})).unwrap();
         s.execute("edit.clearContents", json!({"range": "A1:B2"})).unwrap();
         assert_eq!(step_ops(&mut s, 1).len(), 4, "the four cells set");
-        assert_eq!(step_ops(&mut s, 2), vec![json!({"op": "clear", "sheet": "Sheet1", "range": "A1:B2"})]);
+        assert_eq!(step_ops(&mut s, 2), vec![clear_op("Sheet1", "A1:B2")]);
     }
 
     #[test]
@@ -601,32 +1068,69 @@ mod tests {
         let ops = step_ops(&mut s, 2);
         assert_eq!(
             ops,
-            vec![json!({
-                "op": "paste", "sheet": "Sheet1", "range": "D1:E3",
-                "fromSheet": "Sheet1", "fromRange": "A1:B3", "cut": false, "count": 6
-            })]
+            vec![
+                json!({"item": "copy", "op": "copy", "sheet": "Sheet1", "range": "A1:B3", "src": "A1:B3", "dst": "A1:B3"}),
+                json!({
+                    "item": "paste", "op": "paste", "sheet": "Sheet1", "range": "D1:E3",
+                    "src": "A1:B3", "dst": "D1:E3",
+                    "fromSheet": "Sheet1", "fromRange": "A1:B3", "cut": false, "count": 6
+                }),
+            ]
         );
-        // A cut paste moves its source: the source cells are emptied, and the paste op says so
+        // A cut paste moves its source: the source is its own cut op, and the paste op says so
         // without listing every emptied cell.
         s.execute("edit.cut", json!({"range": "A1:B3"})).unwrap();
         assert_eq!(s.execute("edit.paste", json!({"at": "G1"})).unwrap()["pasted"], "G1:H3");
         let ops = step_ops(&mut s, 3);
         assert_eq!(
             ops,
-            vec![json!({
-                "op": "paste", "sheet": "Sheet1", "range": "G1:H3",
-                "fromSheet": "Sheet1", "fromRange": "A1:B3", "cut": true, "count": 6
-            })]
+            vec![
+                json!({"item": "cut", "op": "cut", "sheet": "Sheet1", "range": "A1:B3", "src": "A1:B3", "dst": "A1:B3"}),
+                json!({
+                    "item": "paste", "op": "paste", "sheet": "Sheet1", "range": "G1:H3",
+                    "src": "A1:B3", "dst": "G1:H3",
+                    "fromSheet": "Sheet1", "fromRange": "A1:B3", "cut": true, "count": 6
+                }),
+            ]
         );
         assert!(ops.iter().all(|op| op["op"] != "cell"), "no per-cell ops for a cut paste: {ops:?}");
         assert!(s.execute("cell.get", json!({"cell": "A1"})).unwrap()["value"].is_null(), "the cut source is empty");
     }
 
     #[test]
+    fn paste_reports_a_sheet_qualified_source_and_destination() {
+        let mut s = session();
+        s.execute("home.insertSheet", json!({"name": "Data"})).unwrap();
+        s.execute("range.setValues", json!({"range": "A1:B2", "values": [[1, 2], [3, 4]]})).unwrap();
+        s.execute("edit.copy", json!({"range": "A1:B2"})).unwrap();
+        // Paste from the other sheet while Sheet1 is active: the source is qualified, the
+        // destination is not.
+        s.execute("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+        s.execute("edit.paste", json!({"at": "D1"})).unwrap();
+        assert_eq!(
+            step_ops(&mut s, 3),
+            vec![
+                json!({"item": "copy", "op": "copy", "sheet": "Data", "range": "A1:B2", "src": "Data!A1:B2", "dst": "Data!A1:B2"}),
+                json!({
+                    "item": "paste", "op": "paste", "sheet": "Sheet1", "range": "D1:E2",
+                    "src": "Data!A1:B2", "dst": "D1:E2",
+                    "fromSheet": "Data", "fromRange": "A1:B2", "cut": false, "count": 4
+                }),
+            ]
+        );
+    }
+
+    #[test]
     fn text_paste_reports_its_destination_without_a_source() {
         let mut s = session();
         s.execute("edit.paste", json!({"at": "C2", "text": "1\t2\n3\t4"})).unwrap();
-        assert_eq!(step_ops(&mut s, 1), vec![json!({"op": "paste", "sheet": "Sheet1", "range": "C2:D3", "cut": false, "count": 4})]);
+        assert_eq!(
+            step_ops(&mut s, 1),
+            vec![json!({
+                "item": "paste", "op": "paste", "sheet": "Sheet1", "range": "C2:D3",
+                "src": "", "dst": "C2:D3", "cut": false, "count": 4
+            })]
+        );
     }
 
     #[test]
@@ -637,7 +1141,13 @@ mod tests {
         // The text differs from the copied text, so Paste pastes the text, not the copied cell.
         s.execute("edit.paste", json!({"at": "C1", "text": "other"})).unwrap();
         let ops = step_ops(&mut s, 2);
-        assert_eq!(ops, vec![json!({"op": "paste", "sheet": "Sheet1", "range": "C1", "cut": false, "count": 1})]);
+        assert_eq!(
+            ops,
+            vec![json!({
+                "item": "paste", "op": "paste", "sheet": "Sheet1", "range": "C1",
+                "src": "", "dst": "C1", "cut": false, "count": 1
+            })]
+        );
         assert!(ops[0].get("fromSheet").is_none() && ops[0].get("fromRange").is_none(), "{ops:?}");
     }
 
@@ -649,9 +1159,10 @@ mod tests {
         assert_eq!(
             step_ops(&mut s, 2),
             vec![
-                json!({"op": "cut", "sheet": "Sheet1", "range": "A1:B2"}),
+                json!({"item": "cut", "op": "cut", "sheet": "Sheet1", "range": "A1:B2", "src": "A1:B2", "dst": "A1:B2"}),
                 json!({
-                    "op": "paste", "sheet": "Sheet1", "range": "D1:E2",
+                    "item": "paste", "op": "paste", "sheet": "Sheet1", "range": "D1:E2",
+                    "src": "A1:B2", "dst": "D1:E2",
                     "fromSheet": "Sheet1", "fromRange": "A1:B2", "cut": true, "count": 4
                 }),
             ]
@@ -663,7 +1174,19 @@ mod tests {
         let mut s = session();
         s.execute("range.setValues", json!({"range": "A1:B2", "values": [[1, 2], [3, 4]]})).unwrap();
         s.grouped("Clear Contents", |s| s.execute("edit.clearContents", json!({"range": "A1:B2"}))).unwrap();
-        assert_eq!(step_ops(&mut s, 2), vec![json!({"op": "clear", "sheet": "Sheet1", "range": "A1:B2"})]);
+        assert_eq!(step_ops(&mut s, 2), vec![clear_op("Sheet1", "A1:B2")]);
+    }
+
+    #[test]
+    fn grouped_clear_labels_become_clear_ops() {
+        let mut s = session();
+        s.execute("cell.set", json!({"cell": "A1", "input": "x"})).unwrap();
+        s.execute("home.bold", json!({"range": "A1:B2"})).unwrap();
+        s.grouped("Clear All", |s| s.execute("edit.clearAll", json!({"range": "A1:B2"}))).unwrap();
+        assert_eq!(step_ops(&mut s, 3), vec![clear_op("Sheet1", "A1:B2")]);
+        s.execute("home.italic", json!({"range": "A1:B2"})).unwrap();
+        s.grouped("Clear Formats", |s| s.execute("edit.clearFormats", json!({"range": "A1:B2"}))).unwrap();
+        assert_eq!(step_ops(&mut s, 5), vec![clear_op("Sheet1", "A1:B2")]);
     }
 
     #[test]
@@ -671,13 +1194,56 @@ mod tests {
         let mut s = session();
         s.execute("range.setValues", json!({"range": "A1:B2", "values": [[1, 2], [3, 4]]})).unwrap();
         s.execute("home.deleteRows", json!({"rows": "1:1"})).unwrap();
-        assert_eq!(step_ops(&mut s, 2), vec![json!({"op": "deleteRows", "sheet": "Sheet1", "range": "1:1"})]);
+        assert_eq!(
+            step_ops(&mut s, 2),
+            vec![json!({"item": "delete", "op": "deleteRows", "sheet": "Sheet1", "range": "1:1", "src": "1:1", "dst": "1:1"})]
+        );
         s.execute("home.deleteColumns", json!({"cols": "A:B"})).unwrap();
-        assert_eq!(step_ops(&mut s, 3), vec![json!({"op": "deleteColumns", "sheet": "Sheet1", "range": "A:B"})]);
+        assert_eq!(
+            step_ops(&mut s, 3),
+            vec![json!({"item": "delete", "op": "deleteColumns", "sheet": "Sheet1", "range": "A:B", "src": "A:B", "dst": "A:B"})]
+        );
         s.execute("home.insertRows", json!({"rows": "3:5"})).unwrap();
-        assert_eq!(step_ops(&mut s, 4), vec![json!({"op": "insertRows", "sheet": "Sheet1", "range": "3:5"})]);
+        assert_eq!(
+            step_ops(&mut s, 4),
+            vec![json!({"item": "insert", "op": "insertRows", "sheet": "Sheet1", "range": "3:5", "src": "3:5", "dst": "3:5"})]
+        );
         s.execute("home.insertColumns", json!({"cols": "B:B", "count": 2})).unwrap();
-        assert_eq!(step_ops(&mut s, 5), vec![json!({"op": "insertColumns", "sheet": "Sheet1", "range": "B:C"})]);
+        assert_eq!(
+            step_ops(&mut s, 5),
+            vec![json!({"item": "insert", "op": "insertColumns", "sheet": "Sheet1", "range": "B:C", "src": "B:C", "dst": "B:C"})]
+        );
+    }
+
+    #[test]
+    fn references_are_sheet_qualified_outside_the_active_sheet() {
+        let mut s = session();
+        s.execute("home.insertSheet", json!({"name": "Data"})).unwrap();
+        s.execute("home.insertSheet", json!({"name": "My Sheet"})).unwrap();
+        s.execute("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+        s.execute("cell.set", json!({"sheet": "Data", "cell": "B1", "input": "x"})).unwrap();
+        s.execute("cell.set", json!({"sheet": "My Sheet", "cell": "C1", "input": "y"})).unwrap();
+        s.execute("home.deleteRows", json!({"sheet": "My Sheet", "rows": "2:3"})).unwrap();
+        s.execute("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+        let h = history(&mut s);
+        assert_eq!(h["activeSheet"], "Sheet1");
+        let data = &h["steps"][3]["ops"][0];
+        assert_eq!((data["sheet"].as_str(), data["src"].as_str(), data["dst"].as_str()), (Some("Data"), Some("Data!B1"), Some("Data!B1")));
+        let quoted = &h["steps"][4]["ops"][0];
+        assert_eq!(
+            (quoted["sheet"].as_str(), quoted["src"].as_str(), quoted["dst"].as_str()),
+            (Some("My Sheet"), Some("'My Sheet'!C1"), Some("'My Sheet'!C1"))
+        );
+        let deleted = &h["steps"][5]["ops"][0];
+        assert_eq!((deleted["item"].as_str(), deleted["op"].as_str(), deleted["range"].as_str()), (Some("delete"), Some("deleteRows"), Some("2:3")));
+        assert_eq!((deleted["src"].as_str(), deleted["dst"].as_str()), (Some("'My Sheet'!2:3"), Some("'My Sheet'!2:3")));
+        // The prefix follows the active sheet when the history is read: none for a sheet that is
+        // active now, a prefix for the others.
+        s.execute("sheet.activate", json!({"sheet": "Data"})).unwrap();
+        let h = history(&mut s);
+        assert_eq!(h["activeSheet"], "Data");
+        assert_eq!(h["steps"][3]["ops"][0]["src"], "B1");
+        assert_eq!(h["steps"][4]["ops"][0]["src"], "'My Sheet'!C1");
     }
 
     #[test]
@@ -687,7 +1253,7 @@ mod tests {
         s.execute("edit.clearContents", json!({"range": "A1:B2"})).unwrap();
         let before = history(&mut s);
         let clear_ops = before["steps"][2]["ops"].clone();
-        assert_eq!(clear_ops, json!([{"op": "clear", "sheet": "Sheet1", "range": "A1:B2"}]));
+        assert_eq!(clear_ops, json!([clear_op("Sheet1", "A1:B2")]));
         s.execute("edit.undo", json!({})).unwrap();
         let undone = history(&mut s);
         assert_eq!(undone["position"], 1);
@@ -716,15 +1282,62 @@ mod tests {
         let mut s = session();
         s.execute("cell.set", json!({"cell": "A1", "input": "x"})).unwrap();
         s.execute("sheet.rename", json!({"name": "Data"})).unwrap();
-        assert_eq!(step_ops(&mut s, 2), vec![json!({"op": "renameSheet", "from": "Sheet1", "to": "Data"})]);
+        assert_eq!(
+            step_ops(&mut s, 2),
+            vec![json!({"item": "rename", "op": "renameSheet", "from": "Sheet1", "to": "Data", "src": "Sheet1", "dst": "Data"})]
+        );
         s.execute("home.bold", json!({"range": "A1:B2"})).unwrap();
-        assert_eq!(step_ops(&mut s, 3), vec![json!({"op": "format", "sheet": "Data", "range": "A1:B2", "count": 4})]);
+        assert_eq!(
+            step_ops(&mut s, 3),
+            vec![json!({
+                "item": "format", "op": "format", "sheet": "Data", "range": "A1:B2",
+                "src": "A1:B2", "dst": "A1:B2", "count": 4, "style": "Bold", "A": "Off", "B": "On"
+            })]
+        );
         s.execute("home.insertSheet", json!({"name": "Notes"})).unwrap();
         let ops = step_ops(&mut s, 4);
-        assert!(ops.contains(&json!({"op": "addSheet", "sheet": "Notes"})), "{ops:?}");
+        assert!(ops.contains(&json!({"item": "add", "op": "addSheet", "sheet": "Notes", "src": "Notes", "dst": "Notes"})), "{ops:?}");
         s.execute("home.deleteSheet", json!({"sheet": "Notes"})).unwrap();
         let ops = step_ops(&mut s, 5);
-        assert!(ops.contains(&json!({"op": "deleteSheet", "sheet": "Notes"})), "{ops:?}");
+        assert!(ops.contains(&json!({"item": "delete", "op": "deleteSheet", "sheet": "Notes", "src": "Notes", "dst": "Notes"})), "{ops:?}");
+    }
+
+    #[test]
+    fn modify_ops_carry_display_text_and_content() {
+        let mut s = session();
+        s.execute("cell.set", json!({"cell": "A1", "input": "hello"})).unwrap();
+        s.execute("cell.set", json!({"cell": "A1", "input": "42"})).unwrap();
+        s.execute("cell.set", json!({"cell": "A2", "input": "TRUE"})).unwrap();
+        s.execute("cell.set", json!({"cell": "A3", "input": "#N/A"})).unwrap();
+        s.execute("cell.set", json!({"cell": "A4", "input": "=A1+1"})).unwrap();
+        s.execute("python.set", json!({"cell": "A5", "code": "1+1"})).unwrap();
+        // Text replaced by a number: the old and new values are the display strings.
+        assert_eq!(
+            step_ops(&mut s, 2),
+            vec![json!({
+                "item": "modify", "op": "cell", "sheet": "Sheet1", "cell": "A1",
+                "src": "A1", "dst": "A1", "A": "hello", "B": "42",
+                "before": {"kind": "text", "text": "hello"},
+                "after": {"kind": "number", "text": "42"}
+            })]
+        );
+        // Boolean, error, formula and Python display as the template shows them.
+        for (step, cell, shown, kind) in
+            [(3, "A2", "TRUE", "bool"), (4, "A3", "#N/A", "error"), (5, "A4", "=A1+1", "formula"), (6, "A5", "1+1", "python")]
+        {
+            let ops = step_ops(&mut s, step);
+            assert_eq!(ops.len(), 1, "{cell}: {ops:?}");
+            let op = &ops[0];
+            assert_eq!((op["item"].as_str(), op["op"].as_str()), (Some("modify"), Some("cell")), "{cell}");
+            assert_eq!(op["cell"], cell);
+            assert_eq!((op["src"].as_str(), op["dst"].as_str()), (Some(cell), Some(cell)), "{cell}");
+            assert_eq!(op["A"], "(empty)", "{cell}");
+            assert_eq!(op["B"], shown, "{cell}");
+            assert_eq!(op["after"]["kind"], kind, "{cell}");
+            assert_eq!(op["before"], json!({"kind": "empty", "text": ""}), "{cell}");
+        }
+        // The formula keeps its cached result beside the display text.
+        assert_eq!(step_ops(&mut s, 5)[0]["after"], json!({"kind": "formula", "text": "=A1+1", "result": "43"}));
     }
 
     #[test]
@@ -737,7 +1350,8 @@ mod tests {
         assert_eq!(
             step_ops(&mut s, 3),
             vec![json!({
-                "op": "cell", "sheet": "Sheet1", "cell": "A1",
+                "item": "modify", "op": "cell", "sheet": "Sheet1", "cell": "A1",
+                "src": "A1", "dst": "A1", "A": "1", "B": "5",
                 "before": {"kind": "number", "text": "1"},
                 "after": {"kind": "number", "text": "5"}
             })]
@@ -747,7 +1361,8 @@ mod tests {
         assert_eq!(
             step_ops(&mut s, 4),
             vec![json!({
-                "op": "cell", "sheet": "Sheet1", "cell": "B1",
+                "item": "modify", "op": "cell", "sheet": "Sheet1", "cell": "B1",
+                "src": "B1", "dst": "B1", "A": "=A1+1", "B": "=A1+2",
                 "before": {"kind": "formula", "text": "=A1+1", "result": "6"},
                 "after": {"kind": "formula", "text": "=A1+2", "result": "7"}
             })]
@@ -760,9 +1375,156 @@ mod tests {
         let long = "x".repeat(500);
         s.execute("cell.set", json!({"cell": "A1", "input": long})).unwrap();
         let ops = step_ops(&mut s, 1);
-        let text = ops[0]["after"]["text"].as_str().unwrap();
+        let op = &ops[0];
+        let text = op["after"]["text"].as_str().unwrap();
         assert!(text.ends_with('…'), "{text}");
         assert_eq!(text.chars().count(), MAX_TEXT + 1);
+        assert_eq!(op["A"], "(empty)");
+        assert_eq!(op["B"], op["after"]["text"], "the display string is capped the same way");
+        assert_eq!(op["B"].as_str().unwrap().chars().count(), MAX_TEXT + 1);
+    }
+
+    #[test]
+    fn format_ops_itemise_font_properties() {
+        let mut s = session();
+        s.execute("cell.set", json!({"cell": "A1", "input": "x"})).unwrap();
+        s.execute("home.fontSize", json!({"range": "A1", "size": 10.5})).unwrap();
+        s.execute("home.fontSize", json!({"range": "A1", "size": 19})).unwrap();
+        s.execute("home.fontName", json!({"range": "A1", "name": "宋体"})).unwrap();
+        s.execute("home.bold", json!({"range": "A1"})).unwrap();
+        s.execute("home.italic", json!({"range": "A1"})).unwrap();
+        s.execute("home.strikethrough", json!({"range": "A1"})).unwrap();
+        s.execute("home.underline", json!({"range": "A1", "style": "double"})).unwrap();
+        s.execute("home.superscript", json!({"range": "A1"})).unwrap();
+        s.execute("home.wrapText", json!({"range": "A1"})).unwrap();
+        s.execute("home.shrinkToFit", json!({"range": "A1"})).unwrap();
+        assert_eq!(step_ops(&mut s, 2), vec![format_op("Sheet1", "A1", "Font Size", "11pt", "10.5pt")]);
+        assert_eq!(step_ops(&mut s, 3), vec![format_op("Sheet1", "A1", "Font Size", "10.5pt", "19pt")]);
+        assert_eq!(step_ops(&mut s, 4), vec![format_op("Sheet1", "A1", "Font", "Calibri", "宋体")]);
+        assert_eq!(step_ops(&mut s, 5), vec![format_op("Sheet1", "A1", "Bold", "Off", "On")]);
+        assert_eq!(step_ops(&mut s, 6), vec![format_op("Sheet1", "A1", "Italic", "Off", "On")]);
+        assert_eq!(step_ops(&mut s, 7), vec![format_op("Sheet1", "A1", "Strikethrough", "Off", "On")]);
+        assert_eq!(step_ops(&mut s, 8), vec![format_op("Sheet1", "A1", "Underline", "None", "Double")]);
+        assert_eq!(step_ops(&mut s, 9), vec![format_op("Sheet1", "A1", "Font Position", "Baseline", "Superscript")]);
+        assert_eq!(step_ops(&mut s, 10), vec![format_op("Sheet1", "A1", "Wrap Text", "Off", "On")]);
+        assert_eq!(step_ops(&mut s, 11), vec![format_op("Sheet1", "A1", "Shrink to Fit", "Off", "On")]);
+    }
+
+    #[test]
+    fn format_ops_itemise_alignment_and_number_format() {
+        let mut s = session();
+        s.execute("cell.set", json!({"cell": "A1", "input": "1"})).unwrap();
+        s.execute("home.alignLeft", json!({"range": "A1"})).unwrap();
+        s.execute("home.alignMiddle", json!({"range": "A1"})).unwrap();
+        s.execute("home.increaseIndent", json!({"range": "A1"})).unwrap();
+        s.execute("home.orientation", json!({"range": "A1", "angle": 90})).unwrap();
+        s.execute("home.orientation", json!({"range": "A1", "angle": "vertical"})).unwrap();
+        s.execute("home.numberFormat", json!({"range": "A1", "code": "0.00"})).unwrap();
+        assert_eq!(step_ops(&mut s, 2), vec![format_op("Sheet1", "A1", "Horizontal Alignment", "General", "Left")]);
+        assert_eq!(step_ops(&mut s, 3), vec![format_op("Sheet1", "A1", "Vertical Alignment", "Bottom", "Center")]);
+        assert_eq!(step_ops(&mut s, 4), vec![format_op("Sheet1", "A1", "Indent", "0", "1")]);
+        assert_eq!(step_ops(&mut s, 5), vec![format_op("Sheet1", "A1", "Text Rotation", "0°", "90°")]);
+        assert_eq!(step_ops(&mut s, 6), vec![format_op("Sheet1", "A1", "Text Rotation", "90°", "Vertical")]);
+        assert_eq!(step_ops(&mut s, 7), vec![format_op("Sheet1", "A1", "Number Format", "General", "0.00")]);
+    }
+
+    #[test]
+    fn format_ops_itemise_borders_and_fill_pattern() {
+        let mut s = session();
+        s.execute("cell.set", json!({"cell": "A1", "input": "x"})).unwrap();
+        s.execute("home.borders", json!({"range": "A1", "preset": "bottom", "style": "thin"})).unwrap();
+        s.execute("home.formatCells", json!({"range": "A1", "style": {"borders": {"bottom": {"style": "Thin", "color": {"Rgb": 0xFF0000}}}}}))
+            .unwrap();
+        s.execute("home.formatCells", json!({"range": "A1", "style": {"borders": {"bottom": {"style": "Medium"}}}})).unwrap();
+        s.execute("home.borders", json!({"range": "A1", "preset": "diagonalUp", "style": "dotted"})).unwrap();
+        s.execute(
+            "home.formatCells",
+            json!({"range": "A1", "style": {"fill": {"pattern": "Gray125", "fg": {"Rgb": 0x00FF00}, "bg": {"Rgb": 0x0000FF}}}}),
+        )
+        .unwrap();
+        s.execute("home.formatCells", json!({"range": "A1", "style": {"fill": {"pattern": "Gray50"}}})).unwrap();
+        assert_eq!(step_ops(&mut s, 2), vec![format_op("Sheet1", "A1", "Border Bottom", "None", "Thin")]);
+        // A changed border colour with the same style is its own item.
+        assert_eq!(step_ops(&mut s, 3), vec![format_op("Sheet1", "A1", "Border Bottom Color", "Automatic", "#FF0000")]);
+        assert_eq!(step_ops(&mut s, 4), vec![format_op("Sheet1", "A1", "Border Bottom", "Thin", "Medium")]);
+        assert_eq!(step_ops(&mut s, 5), vec![format_op("Sheet1", "A1", "Diagonal Up", "None", "Dotted")]);
+        // A pattern from or to None/Solid is not itemised; the step still exists with no ops.
+        assert_eq!(step_ops(&mut s, 6), Vec::<Json>::new());
+        assert_eq!(step_ops(&mut s, 7), vec![format_op("Sheet1", "A1", "Fill Pattern", "Gray125", "Gray50")]);
+    }
+
+    #[test]
+    fn forecolor_ops_group_by_resolved_colour() {
+        let mut s = session();
+        s.execute("range.setValues", json!({"range": "A1:B2", "values": [[1, 2], [3, 4]]})).unwrap();
+        s.execute("home.fontColor", json!({"range": "A1:A2", "color": "#C00000"})).unwrap();
+        assert_eq!(step_ops(&mut s, 2), vec![color_op("forecolor", "Sheet1", "A1:A2", 2, None, Some("#C00000"))]);
+        // Different old colours stay separate groups, ordered by their first cell.
+        s.execute("home.fontColor", json!({"range": "A1:B1", "color": "#0000FF"})).unwrap();
+        assert_eq!(
+            step_ops(&mut s, 3),
+            vec![
+                color_op("forecolor", "Sheet1", "A1", 1, Some("#C00000"), Some("#0000FF")),
+                color_op("forecolor", "Sheet1", "B1", 1, None, Some("#0000FF")),
+            ]
+        );
+        // A theme colour resolves against the workbook theme.
+        s.execute("home.fontColor", json!({"range": "B2", "color": {"theme": 4, "tint": -0.25}})).unwrap();
+        let expected = Color::Theme(4, -250).hex(&Theme::default()).unwrap();
+        assert_eq!(step_ops(&mut s, 4), vec![color_op("forecolor", "Sheet1", "B2", 1, None, Some(expected.as_str()))]);
+    }
+
+    #[test]
+    fn backcolor_ops_group_solid_fills_and_clear_fills() {
+        let mut s = session();
+        s.execute("range.setValues", json!({"range": "A1:B2", "values": [[1, 2], [3, 4]]})).unwrap();
+        s.execute("home.fillColor", json!({"range": "A1:B2", "color": "#FFFF00"})).unwrap();
+        assert_eq!(step_ops(&mut s, 2), vec![color_op("backcolor", "Sheet1", "A1:B2", 4, None, Some("#FFFF00"))]);
+        s.execute("home.fillColor", json!({"range": "A1", "color": "#00FF00"})).unwrap();
+        assert_eq!(step_ops(&mut s, 3), vec![color_op("backcolor", "Sheet1", "A1", 1, Some("#FFFF00"), Some("#00FF00"))]);
+        // Clearing the fills keeps the two old colours apart; the three yellow cells bound to A1:B2.
+        s.execute("home.fillColor", json!({"range": "A1:B2", "color": "none"})).unwrap();
+        assert_eq!(
+            step_ops(&mut s, 4),
+            vec![color_op("backcolor", "Sheet1", "A1", 1, Some("#00FF00"), None), color_op("backcolor", "Sheet1", "A1:B2", 3, Some("#FFFF00"), None),]
+        );
+    }
+
+    #[test]
+    fn a_cell_entry_with_a_line_break_lists_its_content_and_style_changes() {
+        let mut s = session();
+        // Typing a line break also turns Wrap Text on: one cell, both a content and a style change.
+        s.execute("cell.set", json!({"cell": "A1", "input": "a\nb"})).unwrap();
+        let ops = step_ops(&mut s, 1);
+        assert_eq!(ops.len(), 2, "{ops:?}");
+        assert_eq!(ops[0]["item"], "modify");
+        assert_eq!(ops[0]["A"], "(empty)");
+        assert_eq!(ops[0]["B"], "a\nb");
+        assert_eq!(ops[0]["before"]["kind"], "empty");
+        assert_eq!(ops[0]["after"]["kind"], "text");
+        assert_eq!(ops[1], format_op("Sheet1", "A1", "Wrap Text", "Off", "On"));
+    }
+
+    #[test]
+    fn a_grouped_step_lists_modify_and_format_ops_for_the_same_cell() {
+        let mut s = session();
+        s.grouped("Edit", |s| {
+            s.execute("cell.set", json!({"cell": "A1", "input": "x"}))?;
+            s.execute("home.bold", json!({"range": "A1"}))
+        })
+        .unwrap();
+        assert_eq!(
+            step_ops(&mut s, 1),
+            vec![
+                json!({
+                    "item": "modify", "op": "cell", "sheet": "Sheet1", "cell": "A1",
+                    "src": "A1", "dst": "A1", "A": "(empty)", "B": "x",
+                    "before": {"kind": "empty", "text": ""},
+                    "after": {"kind": "text", "text": "x"}
+                }),
+                format_op("Sheet1", "A1", "Bold", "Off", "On"),
+            ]
+        );
     }
 
     #[test]

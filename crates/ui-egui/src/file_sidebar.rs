@@ -336,7 +336,7 @@ impl SheetApp {
     /// Sets the config poll due on the next frame (tests and `ui.fileList.reloadConfig`): an edit
     /// written to `setting.yaml` is then read at the next draw instead of at the next 400 ms tick.
     pub fn force_config_poll(&mut self) {
-        self.file_list.config_checked_at = 0.0;
+        self.file_list.config_checked_at = f64::NEG_INFINITY;
     }
 
     /// Forgets the panel sizes egui remembers for the file list (both dock sides, the expanded
@@ -723,6 +723,9 @@ impl SheetApp {
                 "favourite": row_format_json(&self.file_list.formats.favourite),
                 "favouriteList": self.file_list.formats.favourite_list.iter().map(|f| json!({
                     "file": f.file, "fontColor": f.font_color, "backColor": f.back_color,
+                })).collect::<Vec<_>>(),
+                "historyFormats": self.file_list.formats.history_formats.iter().map(|f| json!({
+                    "item": f.item, "fmt": f.fmt,
                 })).collect::<Vec<_>>(),
                 "paths": self.file_list.formats.paths.iter().map(|(k, v)| (k.clone(), Json::from(v.clone()))).collect::<serde_json::Map<String, Json>>(),
                 "reloadHint": {

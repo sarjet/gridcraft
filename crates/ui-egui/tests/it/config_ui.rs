@@ -79,25 +79,7 @@ fn open_other(h: &mut Harness, lib: &Path) {
     h.run_steps(4);
 }
 
-#[test]
-fn margin_favourite_colours_and_dir_spaces_render_and_reload_from_setting_yaml() {
-    let root = temp_dir("render");
-    let app_dir = root.join("app");
-    let lib = root.join("lib");
-    std::fs::create_dir_all(&app_dir).unwrap();
-    for name in ["e1.xlsx", "e2.xlsx", "e3.xlsx", "other.xlsx"] {
-        write_book(&lib.join(name));
-    }
-    let settings = settings_yaml(&lib, "[3, 2, 5, 4]", "  [{dir}]", "[150, 450, 3]", ("#000000", "#009933"), true);
-    std::fs::write(app_dir.join("setting.yaml"), &settings).unwrap();
-
-    // The same files with the default (zero) margin, to compare item geometry against.
-    let plain_dir = root.join("plain");
-    std::fs::create_dir_all(&plain_dir).unwrap();
-    std::fs::write(plain_dir.join("setting.yaml"), settings_yaml(&lib, "[0, 0, 0, 0]", "  [{dir}]", "[150, 450, 3]", ("#000000", "#009933"), true)).unwrap();
-
-    let mut h = attached_harness(&app_dir);
-    open_other(&mut h, &lib);
+fn check_settings(h: &Harness, lib: &Path) -> String {
     let info = h.state().file_list_json();
     assert_eq!(info["settings"]["filespace"]["margin"], serde_json::json!([3, 2, 5, 4]));
     assert_eq!(info["settings"]["reloadHint"], serde_json::json!({"on": 150, "off": 450, "count": 3}));
@@ -119,9 +101,12 @@ fn margin_favourite_colours_and_dir_spaces_render_and_reload_from_setting_yaml()
     assert_eq!(opened[0].label, format!("other.xlsx {dir_text}"));
     assert_eq!(h.state().file_list.hint_dir(), Some(dir_text.as_str()));
     h.get_by_label(&dir_text);
+    dir_text
+}
 
+fn check_favourites(h: &Harness) {
     // Favourites from setting.yaml come first, in list order, glob-expanded and de-duplicated;
-    // the second rule's e2 match and the {pwd} copy of e3 add nothing new.
+    // the second rule's e2 match, the {pwd} copy and the plain rule add nothing new.
     let favs = h.state().file_favourite_entries();
     let names: Vec<&str> = favs.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["e1.xlsx", "e2.xlsx", "e3.xlsx", "other.xlsx"], "the drive1 e*.xlsx glob, sorted by name, then the plain rule");
@@ -136,30 +121,39 @@ fn margin_favourite_colours_and_dir_spaces_render_and_reload_from_setting_yaml()
     assert_eq!(fav_json["favourite"][0]["fontColor"], "#000000");
     assert_eq!(fav_json["favourite"][0]["backColor"], "#009933");
     assert_eq!(fav_json["favourite"][0]["fromConfig"], true);
+}
 
-    h.run_steps(2);
-    // The green background and the dark font colour are painted on the favourite row.
+/// The green background and the dark font colour are painted on the first favourite row; returns
+/// the name's left edge for the margin comparison.
+fn check_favourite_paint(h: &Harness) -> f32 {
+    let favs = h.state().file_favourite_entries();
     let row = h.get_by_role_and_label(Role::Button, &favs[0].label).rect();
     let green = Color32::from_rgb(0, 0x99, 0x33);
-    assert!(filled_rects_in(&h, row, green) >= 1, "the backcolor fills the favourite row");
-    let (name_colour, name_rect) = text_in_row(&h, row, "e1.xlsx").expect("the favourite row paints its name");
+    assert!(filled_rects_in(h, row, green) >= 1, "the backcolor fills the favourite row");
+    let (name_colour, name_rect) = text_in_row(h, row, "e1.xlsx").expect("the favourite row paints its name");
     assert_eq!(name_colour, Color32::from_rgb(0, 0, 0), "the fontcolor is used for the name");
+    name_rect.left()
+}
 
-    // Margin: [top, right, bottom, left] = [3, 2, 5, 4]: the gap between two items grows by
-    // top+bottom (8 px) and the content starts 4 px further right than with no margin.
-    let mut plain = attached_harness(&plain_dir);
-    open_other(&mut plain, &lib);
-    plain.run_steps(2);
-    let plain_row = plain.get_by_role_and_label(Role::Button, &favs[0].label).rect();
-    let (_, plain_name) = text_in_row(&plain, plain_row, "e1.xlsx").expect("plain row paints its name");
-    let next_plain = plain.get_by_role_and_label(Role::Button, &favs[1].label).rect();
+/// Margin [top, right, bottom, left] = [3, 2, 5, 4]: the gap between two items grows by top+bottom
+/// (8 px) and the content starts 4 px further right than with no margin. Returns the no-margin
+/// name's left edge for the later reload comparison.
+fn check_margin(h: &Harness, plain: &Harness, name_left: f32) -> f32 {
+    let favs = h.state().file_favourite_entries();
+    let row = h.get_by_role_and_label(Role::Button, &favs[0].label).rect();
     let next = h.get_by_role_and_label(Role::Button, &favs[1].label).rect();
+    let plain_row = plain.get_by_role_and_label(Role::Button, &favs[0].label).rect();
+    let next_plain = plain.get_by_role_and_label(Role::Button, &favs[1].label).rect();
+    let (_, plain_name) = text_in_row(plain, plain_row, "e1.xlsx").expect("plain row paints its name");
     assert!((next.top() - row.bottom() - (next_plain.top() - plain_row.bottom()) - 8.0).abs() <= 0.6, "margin top+bottom adds 8 px of spacing");
-    assert!((name_rect.left() - plain_name.left() - 4.0).abs() <= 0.6, "margin left shifts the content by 4 px");
+    assert!((name_left - plain_name.left() - 4.0).abs() <= 0.6, "margin left shifts the content by 4 px");
+    plain_name.left()
+}
 
+fn check_reload_edit(h: &mut Harness, app_dir: &Path, lib: &Path, plain_left: f32) {
     // Editing setting.yaml takes effect while the app runs (no restart): the margin goes away,
     // the directory indentation and colours change, the favourite list empties.
-    std::fs::write(app_dir.join("setting.yaml"), settings_yaml(&lib, "[0, 0, 0, 0]", "[{dir}]", "[60, 120, 2]", ("#ff0000", "#0000ff"), false)).unwrap();
+    std::fs::write(app_dir.join("setting.yaml"), settings_yaml(lib, "[0, 0, 0, 0]", "[{dir}]", "[60, 120, 2]", ("#ff0000", "#0000ff"), false)).unwrap();
     // No explicit reload call: the 400 ms config poll reads the edit on its own.
     std::thread::sleep(Duration::from_millis(500));
     h.run_steps(3);
@@ -174,20 +168,55 @@ fn margin_favourite_colours_and_dir_spaces_render_and_reload_from_setting_yaml()
     assert_eq!(h.state().file_list.hint_dir(), Some(bare_dir.as_str()));
     assert!(h.state().file_favourite_entries().is_empty());
     h.run_steps(2);
-    h.get_by_role_and_label(Role::Button, &format!("other.xlsx {bare_dir}"));
-    let (_, name_after) = text_in_row(&h, h.get_by_role_and_label(Role::Button, &format!("other.xlsx {bare_dir}")).rect(), "other.xlsx").expect("the open row paints its name");
-    assert!((name_after.left() - plain_name.left()).abs() <= 0.6, "the left margin is gone after the reload");
+    let row = h.get_by_role_and_label(Role::Button, &format!("other.xlsx {bare_dir}")).rect();
+    let (_, name_after) = text_in_row(h, row, "other.xlsx").expect("the open row paints its name");
+    assert!((name_after.left() - plain_left).abs() <= 0.6, "the left margin is gone after the reload");
+}
 
+fn check_reload_command(h: &mut Harness, app_dir: &Path, lib: &Path, dir_text: &str) {
     // `ui.fileList.reloadConfig` reads an edit immediately (agents and the menu use it).
-    let second = settings_yaml(&lib, "[1, 0, 1, 0]", "  [{dir}]", "[100, 400, 3]", ("#000000", "#009933"), true);
+    let second = settings_yaml(lib, "[1, 0, 1, 0]", "  [{dir}]", "[100, 400, 3]", ("#000000", "#009933"), true);
     std::fs::write(app_dir.join("setting.yaml"), &second).unwrap();
     let reloaded = h.state_mut().run("ui.fileList.reloadConfig", serde_json::json!({})).unwrap();
     assert_eq!(reloaded["settings"]["filespace"]["margin"], serde_json::json!([1, 0, 1, 0]));
     assert_eq!(reloaded["settings"]["reloadHint"], serde_json::json!({"on": 100, "off": 400, "count": 3}));
     assert_eq!(reloaded["settings"]["favouriteList"].as_array().unwrap().len(), 4);
     h.run_steps(2);
-    assert_eq!(h.state().file_open_entries()[0].dir.as_deref(), Some(dir_text.as_str()));
+    assert_eq!(h.state().file_open_entries()[0].dir.as_deref(), Some(dir_text));
     assert_eq!(h.state().file_favourite_entries().len(), 4);
+}
+
+#[test]
+fn margin_favourite_colours_and_dir_spaces_render_and_reload_from_setting_yaml() {
+    let root = temp_dir("render");
+    let app_dir = root.join("app");
+    let lib = root.join("lib");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    for name in ["e1.xlsx", "e2.xlsx", "e3.xlsx", "other.xlsx"] {
+        write_book(&lib.join(name));
+    }
+    let settings = settings_yaml(&lib, "[3, 2, 5, 4]", "  [{dir}]", "[150, 450, 3]", ("#000000", "#009933"), true);
+    std::fs::write(app_dir.join("setting.yaml"), &settings).unwrap();
+
+    // The same files with the default (zero) margin, to compare item geometry against.
+    let plain_dir = root.join("plain");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    std::fs::write(plain_dir.join("setting.yaml"), settings_yaml(&lib, "[0, 0, 0, 0]", "  [{dir}]", "[150, 450, 3]", ("#000000", "#009933"), true)).unwrap();
+
+    let mut h = attached_harness(&app_dir);
+    open_other(&mut h, &lib);
+    let dir_text = check_settings(&h, &lib);
+    check_favourites(&h);
+    h.run_steps(2);
+    let name_left = check_favourite_paint(&h);
+
+    let mut plain = attached_harness(&plain_dir);
+    open_other(&mut plain, &lib);
+    plain.run_steps(2);
+    let plain_left = check_margin(&h, &plain, name_left);
+
+    check_reload_edit(&mut h, &app_dir, &lib, plain_left);
+    check_reload_command(&mut h, &app_dir, &lib, &dir_text);
 
     let _ = std::fs::remove_dir_all(&root);
 }

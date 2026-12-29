@@ -3,7 +3,7 @@
 //! unsaved edits is never replaced.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use egui::{Color32, Shape, vec2};
 use egui_kittest::kittest::Queryable as _;
@@ -104,9 +104,9 @@ fn an_external_save_reloads_a_clean_workbook_and_blinks_the_green_hint_three_tim
     // ordinary path preview is back.
     let mut phases = 0;
     let mut was_on = false;
-    let start = Instant::now();
+    let start = gridcraft_ui_egui::monotonic_ms();
     let mut saw_off = false;
-    while start.elapsed() < Duration::from_millis(2300) {
+    while gridcraft_ui_egui::monotonic_ms() - start < 2300.0 {
         let on = h.query_by_label("Reloaded report.xlsx").is_some();
         if on && !was_on {
             phases += 1;
