@@ -52,6 +52,9 @@ fn square_colour(palette: crate::history_format::Palette, dark: bool) -> Color32
 pub struct HistoryPanel {
     /// The panel is showing beside the file list.
     pub open: bool,
+    /// The operation-history search box's text: steps whose text does not contain every word are
+    /// hidden while it is not empty.
+    pub search: String,
     /// The next draw scrolls the history list to the current step (after a jump restored one).
     pub(crate) reveal_current: bool,
     cached: Option<Cached>,
@@ -104,6 +107,7 @@ impl SheetApp {
         let steps = data.get("steps").cloned().unwrap_or_else(|| Json::Array(Vec::new()));
         serde_json::json!({
             "open": open,
+            "search": self.history_panel.search.clone(),
             "doc": doc,
             "title": title,
             "position": position,
@@ -117,6 +121,17 @@ impl SheetApp {
     /// `ui.history.toggle`: opens, closes or (with no `open`) flips the panel.
     pub fn history_toggle(&mut self, open: Option<bool>) -> Json {
         self.history_panel.open = open.unwrap_or(!self.history_panel.open);
+        if !self.history_panel.open {
+            self.history_panel.search.clear();
+        }
+        self.history_json()
+    }
+
+    /// `ui.history.search`: the text the history panel's search box holds (an empty query shows
+    /// every step). Matching is case-insensitive; every whitespace-separated word must appear in
+    /// a step's label, description or operation data.
+    pub fn history_search(&mut self, query: &str) -> Json {
+        self.history_panel.search = query.trim().to_string();
         self.history_json()
     }
 
@@ -136,15 +151,15 @@ impl SheetApp {
         if step > total {
             return Err(format!("step {step} is outside 0..={total}"));
         }
-        if step == position {
-            return Ok(self.history_json());
+        if step != position {
+            let (command, params) = if step < position {
+                ("edit.undo", serde_json::json!({"steps": (position - step) as u32}))
+            } else {
+                ("edit.redo", serde_json::json!({"steps": (step - position) as u32}))
+            };
+            self.run(command, params)?;
         }
-        let (command, params) = if step < position {
-            ("edit.undo", serde_json::json!({"steps": (position - step) as u32}))
-        } else {
-            ("edit.redo", serde_json::json!({"steps": (step - position) as u32}))
-        };
-        self.run(command, params)?;
+        // Clicking the step that is already current still brings its cells into view.
         self.history_panel.reveal_current = true;
         let mut focus: Option<Json> = None;
         if step > 0
@@ -182,9 +197,10 @@ impl SheetApp {
 /// of a paste, otherwise the bounding range of the changed cells/ranges (whole-row and
 /// whole-column references are used as they are); a new or renamed sheet is activated.
 fn focus_target(ops: &[Json]) -> Option<(String, String)> {
-    // A paste makes its destination the place to look at (the source copy/cut op is skipped).
+    // A paste (or the combined copy/cut + paste op) makes its destination the place to look at.
     for op in ops.iter().rev() {
-        if item_of(op) == "paste" {
+        let item = item_of(op);
+        if matches!(item.as_str(), "paste" | "copy" | "cut") {
             let sheet = op.get("sheet").and_then(Json::as_str).unwrap_or("").to_string();
             let range = op
                 .get("range")
@@ -350,7 +366,16 @@ fn op_lines(app: &SheetApp, t: &Tokens, steps: &[Json], dark: bool) -> Vec<Line>
         let b = op_field(op, "B");
         let style = op_field(op, "style").unwrap_or_default();
         let count = op.get("count").and_then(Json::as_u64);
-        let values = Placeholders { src: &src, dst: &dst, a: a.as_deref(), b: b.as_deref(), style: &style, count };
+        let cell_text = op_field(op, "cellText").unwrap_or_default();
+        let values = Placeholders {
+            src: &src,
+            dst: &dst,
+            a: a.as_deref(),
+            b: b.as_deref(),
+            style: &style,
+            count,
+            cell_text: &cell_text,
+        };
         let rendered = match custom.iter().rev().find(|f| f.item == item).map(|f| f.fmt.clone()) {
             Some(fmt) => format_template(&fmt, &item, &values, lang),
             None => match default_template(&item) {
@@ -438,6 +463,36 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 });
             });
             ui.add_space(2.0);
+            // The history search box sits directly under the header row (level with the file
+            // list's "Collapse file list" button, just below it visually).
+            let search_hint = lang.tr("Search history");
+            let mut clear_search = false;
+            ui.horizontal(|ui| {
+                let clear_w = if app.history_panel.search.is_empty() { 0.0 } else { 22.0 };
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut app.history_panel.search)
+                        .id_salt("gridcraft_history_search")
+                        .hint_text(RichText::new(search_hint).font(theme::ui_font(11.0)).color(t.text_dim))
+                        .desired_width((ui.available_width() - clear_w).max(60.0))
+                        .font(theme::ui_font(11.5)),
+                );
+                ui.ctx().accesskit_node_builder(edit.id, |node| node.set_label(search_hint));
+                if edit.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    clear_search = true;
+                }
+                if !app.history_panel.search.is_empty() {
+                    let tip = lang.tr("Clear search");
+                    let resp = crate::widgets::icon_button(ui, Icon::Close, t.text_dim, tip, vec2(18.0, 18.0));
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+                    if resp.clicked() {
+                        clear_search = true;
+                    }
+                }
+            });
+            if clear_search {
+                app.history_panel.search.clear();
+            }
+            ui.add_space(2.0);
             let Some(data) = &data else {
                 ui.add_space(8.0);
                 ui.add(egui::Label::new(RichText::new(lang.tr("No open files")).font(theme::ui_font(11.5)).color(t.text_dim)).wrap());
@@ -446,7 +501,87 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             let position = data.get("position").and_then(Json::as_u64).unwrap_or(0) as usize;
             let total = data.get("total").and_then(Json::as_u64).unwrap_or(0) as usize;
             let steps: Vec<Json> = data.get("steps").and_then(Json::as_array).cloned().unwrap_or_default();
-            let counter = lang.tr_fill("Step {step} of {total}", &[("step", &position.to_string()), ("total", &total.to_string())]);
+            // Prepare each step once: its description lines, accessible name and search text
+            // (the visible text, the command label and the raw op data, so values hidden by a
+            // slice such as {CellText[0:7]} can be searched too).
+            struct Prepared {
+                index: u64,
+                is_current: bool,
+                is_redo: bool,
+                badge: String,
+                header: Line,
+                lines: Vec<Line>,
+                accessible: String,
+                tooltip: String,
+                haystack: String,
+            }
+            let mut prepared: Vec<Prepared> = Vec::new();
+            for step in steps.iter().rev() {
+                let Some(index) = step.get("index").and_then(Json::as_u64) else { continue };
+                let is_current = index as usize == position;
+                let is_redo = (index as usize) > position;
+                let label = step.get("label").and_then(Json::as_str).unwrap_or("");
+                let ops: Vec<Json> = step.get("ops").and_then(Json::as_array).cloned().unwrap_or_default();
+                let all_lines = op_lines(app, &t, &ops, dark);
+                let mut lines: Vec<Line> = all_lines.iter().take(MAX_LINES).cloned().collect();
+                let hidden = all_lines.len().saturating_sub(lines.len());
+                if hidden > 0 {
+                    let more = lang.tr_fill("+ {n} more", &[("n", &hidden.to_string())]);
+                    lines.push(vec![seg(more, t.text_dim, 11.0, false)]);
+                }
+                let badge = if is_current {
+                    if index as usize == total { lang.tr("Latest") } else { lang.tr("Current") }
+                } else if is_redo {
+                    lang.tr("Redo")
+                } else {
+                    ""
+                };
+                let header_line: Line = if index == 0 {
+                    vec![seg(lang.tr("Initial state"), t.text_dim, 10.5, true)]
+                } else {
+                    vec![
+                        seg(format!("#{index}"), t.text_dim, 10.5, true),
+                        seg("  ", t.text_dim, 10.5, false),
+                        seg(lang.tr(label), t.text_dim, 10.5, false),
+                    ]
+                };
+                let header_text = line_text(&header_line);
+                let accessible = accessible_text(&header_text, &lines, badge);
+                let tooltip = if is_current {
+                    lang.tr("Current state").to_string()
+                } else if is_redo {
+                    lang.tr_fill("Click to redo to step {step}", &[("step", &index.to_string())])
+                } else if index == 0 {
+                    lang.tr("Click to undo all steps").to_string()
+                } else {
+                    lang.tr_fill("Click to undo to step {step}", &[("step", &index.to_string())])
+                };
+                let data_text = serde_json::to_string(&ops).unwrap_or_default();
+                let haystack = format!("{accessible} {label} {data_text}").to_lowercase();
+                prepared.push(Prepared {
+                    index,
+                    is_current,
+                    is_redo,
+                    badge: badge.to_string(),
+                    header: header_line,
+                    lines,
+                    accessible,
+                    tooltip,
+                    haystack,
+                });
+            }
+            // Every whitespace-separated word of the query must appear in the step's text.
+            let query = app.history_panel.search.trim().to_lowercase();
+            let terms: Vec<&str> = query.split_whitespace().collect();
+            let visible: Vec<&Prepared> = prepared.iter().filter(|p| terms.iter().all(|term| p.haystack.contains(term))).collect();
+            let counter = if terms.is_empty() {
+                lang.tr_fill("Step {step} of {total}", &[("step", &position.to_string()), ("total", &total.to_string())])
+            } else {
+                lang.tr_fill(
+                    "Matched {matched} of {total} steps",
+                    &[("matched", &visible.len().to_string()), ("total", &steps.len().to_string())],
+                )
+            };
             ui.horizontal(|ui| {
                 if !title.is_empty() {
                     ui.add(egui::Label::new(RichText::new(clip(&title, 34)).font(theme::ui_font(11.0)).color(t.text_dim)).truncate());
@@ -462,6 +597,12 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                     egui::Label::new(RichText::new(lang.tr("No operations yet")).font(theme::ui_font(11.5)).color(t.text_dim)).wrap(),
                 );
             }
+            if !terms.is_empty() && visible.is_empty() {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(RichText::new(lang.tr("No matching operations")).font(theme::ui_font(11.5)).color(t.text_dim)).wrap(),
+                );
+            }
             // Newest first: the current state is at the top when nothing has been undone; after
             // undoing, the steps above the current one are the ones Redo can restore (shown dimmed).
             let mut row_ids: Vec<egui::Id> = Vec::new();
@@ -469,67 +610,28 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             let reveal_current = app.history_panel.reveal_current;
             egui::ScrollArea::vertical().id_salt("gridcraft_history_panel_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 let avail = ui.available_width().max(80.0);
-                for step in steps.iter().rev() {
-                    let Some(index) = step.get("index").and_then(Json::as_u64) else { continue };
-                    let is_current = index as usize == position;
-                    let is_redo = (index as usize) > position;
-                    let label = step.get("label").and_then(Json::as_str).unwrap_or("");
-                    let ops: Vec<Json> = step.get("ops").and_then(Json::as_array).cloned().unwrap_or_default();
-                    let all_lines = op_lines(app, &t, &ops, dark);
-                    let mut lines: Vec<Line> = all_lines.iter().take(MAX_LINES).cloned().collect();
-                    let hidden = all_lines.len().saturating_sub(lines.len());
-                    if hidden > 0 {
-                        let more = lang.tr_fill("+ {n} more", &[("n", &hidden.to_string())]);
-                        lines.push(vec![seg(more, t.text_dim, 11.0, false)]);
-                    }
-                    let badge = if is_current {
-                        if index as usize == total { lang.tr("Latest") } else { lang.tr("Current") }
-                    } else if is_redo {
-                        lang.tr("Redo")
-                    } else {
-                        ""
-                    };
-                    let header_line: Line = if index == 0 {
-                        vec![seg(lang.tr("Initial state"), t.text_dim, 10.5, true)]
-                    } else {
-                        vec![
-                            seg(format!("#{index}"), t.text_dim, 10.5, true),
-                            seg("  ", t.text_dim, 10.5, false),
-                            seg(lang.tr(label), t.text_dim, 10.5, false),
-                        ]
-                    };
-                    let header_text = line_text(&header_line);
-                    let accessible = accessible_text(&header_text, &lines, badge);
-                    let hover_tip = if is_current {
-                        lang.tr("Current state").to_string()
-                    } else if is_redo {
-                        lang.tr_fill("Click to redo to step {step}", &[("step", &index.to_string())])
-                    } else if index == 0 {
-                        lang.tr("Click to undo all steps").to_string()
-                    } else {
-                        lang.tr_fill("Click to undo to step {step}", &[("step", &index.to_string())])
-                    };
-                    let id = ui.make_persistent_id(("gridcraft_history_row", index));
+                for p in &visible {
+                    let id = ui.make_persistent_id(("gridcraft_history_row", p.index));
                     row_ids.push(id);
                     let clicked = history_row(
                         ui,
                         avail,
-                        &header_line,
-                        &lines,
-                        is_current,
-                        is_redo,
-                        badge,
-                        &accessible,
-                        &hover_tip,
+                        &p.header,
+                        &p.lines,
+                        p.is_current,
+                        p.is_redo,
+                        &p.badge,
+                        &p.accessible,
+                        &p.tooltip,
                         id,
                         dark,
-                        reveal_current && is_current,
+                        reveal_current && p.is_current,
                     );
                     if ui.memory(|m| m.has_focus(id)) {
                         focused_at = Some(row_ids.len() - 1);
                     }
-                    if clicked && !is_current {
-                        jump = Some(index);
+                    if clicked {
+                        jump = Some(p.index);
                     }
                 }
             });
@@ -555,6 +657,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     app.history_panel.reveal_current = false;
     if close {
         app.history_panel.open = false;
+        app.history_panel.search.clear();
     }
     if let Some(step) = jump
         && let Err(e) = app.run("ui.history.go", serde_json::json!({"step": step}))

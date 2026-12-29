@@ -68,6 +68,13 @@ fn click_history_row(h: &Harness, needle: &str) {
     node.click();
 }
 
+/// How many history rows (buttons) have an accessible name containing `needle`.
+fn history_rows_matching(h: &Harness, needle: &str) -> usize {
+    let wanted = needle.to_string();
+    h.query_all_by(move |node| node.role() == Role::Button && node.label().is_some_and(|label| label.contains(&wanted)))
+        .count()
+}
+
 /// Records the edits the panel test lists: two value edits of A1, a range set, a copy/paste, a
 /// clear, a row delete and a column delete.
 fn record_panel_steps(h: &mut Harness) {
@@ -117,21 +124,22 @@ fn check_step_descriptions(h: &mut Harness) {
 fn check_range_step_descriptions(h: &mut Harness) {
     let data = h.state_mut().history_json();
     let steps = data["steps"].as_array().unwrap();
-    // Paste: a copy op from A1:B3, then the paste to D1:E3.
+    // Paste: one copy op carrying the source, its text preview and the destination D1:E3.
     let paste_ops = steps[4]["ops"].as_array().unwrap();
+    assert_eq!(paste_ops.len(), 1, "a copy-paste is one history op showing source and destination");
     assert_eq!(paste_ops[0]["item"], "copy");
     assert_eq!(paste_ops[0]["op"], "copy");
     assert_eq!(paste_ops[0]["src"], "A1:B3");
-    assert_eq!(paste_ops[1]["item"], "paste");
-    assert_eq!(paste_ops[1]["op"], "paste");
-    assert_eq!(paste_ops[1]["range"], "D1:E3");
-    assert_eq!(paste_ops[1]["fromRange"], "A1:B3");
-    assert_eq!(paste_ops[1]["dst"], "D1:E3");
-    assert_eq!(paste_ops[1]["cut"], false);
+    assert_eq!(paste_ops[0]["dst"], "D1:E3");
+    assert_eq!(paste_ops[0]["range"], "D1:E3");
+    assert_eq!(paste_ops[0]["fromRange"], "A1:B3");
+    assert_eq!(paste_ops[0]["cut"], false);
+    assert_eq!(paste_ops[0]["cellText"], "a b c d e f");
     // Clear A1:B3, delete row 1:1, delete columns A:B.
     assert_eq!(steps[5]["ops"][0]["op"], "clear");
-    assert_eq!(steps[5]["ops"][0]["item"], "clear");
+    assert_eq!(steps[5]["ops"][0]["item"], "delete", "clearing cells uses the delete template");
     assert_eq!(steps[5]["ops"][0]["range"], "A1:B3");
+    assert_eq!(steps[5]["ops"][0]["cellText"], "a b c d e f");
     assert_eq!(steps[6]["ops"][0]["op"], "deleteRows");
     assert_eq!(steps[6]["ops"][0]["item"], "delete");
     assert_eq!(steps[6]["ops"][0]["range"], "1:1");
@@ -165,7 +173,7 @@ fn open_history_panel(h: &mut Harness) -> egui::Rect {
     assert!(two_lines.contains("A1: abc"), "the old value line: {two_lines}");
     h.get_by_label_contains("D1:E3: Paste");
     h.get_by_label_contains("A1:B3: Copy");
-    h.get_by_label_contains("A1:B3: Clear");
+    h.get_by_label_contains("A1:B3: Delete");
     h.get_by_label_contains("1:1: Delete");
     h.get_by_label_contains("A:B: Delete");
     grid_after
@@ -257,6 +265,11 @@ fn the_history_commands_report_the_panel_and_jump_between_steps() {
     assert_eq!(forward["position"], 2);
     let b2 = h.state().session.active().unwrap().wb.sheet(0).unwrap().value(CellRef::parse("B2").unwrap());
     assert_eq!(b2, Value::Number(43.0));
+    // Asking for the step that is already current still focuses its cells.
+    h.state_mut().run("selection.set", serde_json::json!({"range": "A1"})).unwrap();
+    let same = h.state_mut().run("ui.history.go", serde_json::json!({"step": 2})).unwrap();
+    assert_eq!(same["position"], 2);
+    assert_eq!(same["focus"], serde_json::json!({"sheet": "Sheet1", "range": "B2"}), "the current step's cells are still focused");
     let err = h.state_mut().run("ui.history.go", serde_json::json!({"step": 99})).unwrap_err();
     assert!(err.contains("outside"), "{err}");
     let hid = h.state_mut().run("ui.history.toggle", serde_json::json!({"open": false})).unwrap();
@@ -304,6 +317,60 @@ fn jumping_to_a_history_step_selects_and_scrolls_its_cells_into_view() {
     let d = h.state().session.active().unwrap();
     assert_eq!(d.selection.a1(), "A150:B151", "clicking the row focuses its cells too");
     assert!(h.state().view().scroll.y > 1000.0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_history_search_box_sits_under_the_header_and_filters_steps() {
+    let dir = temp_dir("search");
+    let mut h = attached_harness(&dir);
+    record_panel_steps(&mut h);
+    h.state_mut().run("ui.history.toggle", serde_json::json!({"open": true})).unwrap();
+    h.run_steps(3);
+
+    // The search box is labelled "Search history" and sits under the header row, level with
+    // the file list's "Collapse file list" button.
+    let files = h.get_by_label("Files").rect();
+    let search = h.get_by_label("Search history").rect();
+    assert!(search.top() >= files.bottom() - 2.0, "the search box is under the header row: {search:?} vs {files:?}");
+
+    // Filtering hides steps whose text does not contain the query; the count says how many match.
+    let r = h.state_mut().run("ui.history.search", serde_json::json!({"query": "A:B"})).unwrap();
+    assert_eq!(r["search"], "A:B");
+    h.run_steps(2);
+    assert_eq!(history_rows_matching(&h, "A:B: Delete"), 1, "the matching step stays visible");
+    assert_eq!(history_rows_matching(&h, "A1: abc"), 0, "other steps are hidden");
+    h.get_by_label_contains("Matched 1 of 8 steps");
+
+    // A filtered row still jumps to its step.
+    click_history_row(&h, "A:B: Delete");
+    h.run_steps(3);
+    assert_eq!(h.state_mut().history_json()["position"], 7);
+
+    // Every word must match, case-insensitively.
+    h.state_mut().run("ui.history.search", serde_json::json!({"query": "enter DDDD"})).unwrap();
+    h.run_steps(2);
+    assert_eq!(history_rows_matching(&h, "dddddasdf"), 1, "the second edit matches both words");
+    assert_eq!(history_rows_matching(&h, "A:B: Delete"), 0);
+    assert_eq!(history_rows_matching(&h, "A1: (empty)"), 0, "the first edit has no dddd");
+
+    // A query with no match says so.
+    h.state_mut().run("ui.history.search", serde_json::json!({"query": "zzzz"})).unwrap();
+    h.run_steps(2);
+    h.get_by_label("No matching operations");
+    h.get_by_label_contains("Matched 0 of 8 steps");
+
+    // Clearing the query shows every step again.
+    h.state_mut().run("ui.history.search", serde_json::json!({"query": ""})).unwrap();
+    h.run_steps(2);
+    assert_eq!(history_rows_matching(&h, "A:B: Delete"), 1);
+    assert!(history_rows_matching(&h, "A1: abc") >= 1);
+
+    // Closing the panel clears the search so reopening shows the whole history.
+    h.state_mut().run("ui.history.search", serde_json::json!({"query": "A:B"})).unwrap();
+    h.state_mut().run("ui.history.toggle", serde_json::json!({"open": false})).unwrap();
+    assert_eq!(h.state_mut().history_json()["search"], "");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

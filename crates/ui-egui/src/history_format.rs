@@ -136,6 +136,9 @@ pub struct Placeholders<'a> {
     /// For `format`: the style property's English name (`Font Size`, `Font`, ...).
     pub style: &'a str,
     pub count: Option<u64>,
+    /// The cell text preview the engine put on the op (`cellText`), for `{CellText}` /
+    /// `{CellText[0:7]}`.
+    pub cell_text: &'a str,
 }
 
 /// The built-in template for `item`, in English (translated through `Language::tr` when no
@@ -147,8 +150,8 @@ pub fn default_template(item: &str) -> Option<&'static str> {
         "forecolor" => "{src}: ✔️Foreground Color {A} -> {B}",
         "backcolor" => "{src}: ☑️Background Color {A} -> {B}",
         "clear" => "{src}: Clear",
-        "copy" => "{src}: Copy",
-        "cut" => "{src}: Cut",
+        "copy" => "{src}: Copy\n{dst}: Paste",
+        "cut" => "{src}: Cut\n{dst}: Paste",
         "paste" => "{dst}: Paste",
         "delete" => "{src}: Delete",
         "insert" => "{src}: Insert",
@@ -201,10 +204,7 @@ pub fn format_template(template: &str, item: &str, values: &Placeholders<'_>, la
                         continue;
                     };
                     let inner: String = chars[i + 1..close].iter().collect();
-                    let (name, spec) = match inner.split_once(':') {
-                        Some((n, s)) => (n.trim(), Some(s)),
-                        None => (inner.trim(), None),
-                    };
+                    let (name, spec) = split_placeholder(&inner);
                     match placeholder(name, spec, item, values, lang) {
                         Some(pieces) => {
                             if !text.is_empty() {
@@ -249,6 +249,26 @@ pub fn format_template(template: &str, item: &str, values: &Placeholders<'_>, la
     out
 }
 
+/// Splits the inside of `{...}` into its name and optional format spec. A `CellText[...]` name
+/// contains a colon of its own, so its bracket is found first and the spec follows `]:`.
+fn split_placeholder(inner: &str) -> (&str, Option<&str>) {
+    let trimmed = inner.trim();
+    if trimmed.starts_with("CellText[")
+        && let Some(close) = trimmed.find(']')
+    {
+        let name = &trimmed[..=close];
+        let rest = trimmed[close + 1..].trim_start();
+        return match rest.strip_prefix(':') {
+            Some(spec) => (name, Some(spec)),
+            None => (name, None),
+        };
+    }
+    match trimmed.split_once(':') {
+        Some((name, spec)) => (name.trim(), Some(spec)),
+        None => (trimmed, None),
+    }
+}
+
 /// Resolves one placeholder to its padded pieces (`None` for an unknown name, left literal).
 fn placeholder(name: &str, spec: Option<&str>, item: &str, values: &Placeholders<'_>, lang: Language) -> Option<Vec<Piece>> {
     let (fill, align, width) = spec.and_then(parse_format_spec).unwrap_or((' ', '<', 0));
@@ -260,6 +280,14 @@ fn placeholder(name: &str, spec: Option<&str>, item: &str, values: &Placeholders
         "style" => Some(vec![Piece::Text(pad(lang.tr(values.style), fill, align, width))]),
         "count" => Some(vec![Piece::Text(pad(&values.count.map(|c| c.to_string()).unwrap_or_default(), fill, align, width))]),
         "item" => Some(vec![Piece::Text(pad(item, fill, align, width))]),
+        name if name == "CellText" || name.starts_with("CellText[") => {
+            let text = if name == "CellText" {
+                values.cell_text.to_string()
+            } else {
+                slice_text(values.cell_text, name.strip_prefix("CellText[")?.strip_suffix(']')?)?
+            };
+            Some(vec![Piece::Text(pad(&text, fill, align, width))])
+        }
         "A" | "B" => {
             let value = if name == "A" { values.a } else { values.b };
             if item == "forecolor" || item == "backcolor" {
@@ -278,6 +306,47 @@ fn placeholder(name: &str, spec: Option<&str>, item: &str, values: &Placeholders
         }
         _ => None,
     }
+}
+
+/// Slices `text` for `{CellText[..]}`. Indexes are zero-based characters; both ends of a
+/// `[start:end]` range are included, so `[0:7]` is the first 8 characters (the form the user's
+/// templates use), `[0:]` runs to the end, `[:7]` starts at the first character and a negative
+/// index counts from the end (`[-3:]` is the last three characters). A bare `[n]` is one
+/// character. `None` leaves a malformed placeholder visible.
+fn slice_text(text: &str, spec: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len() as i64;
+    if n == 0 {
+        return Some(String::new());
+    }
+    let index = |raw: &str| raw.trim().parse::<i64>().ok();
+    let start_index = |raw: &str| -> Option<usize> {
+        let v = index(raw)?;
+        Some(if v < 0 { (n + v).max(0) } else { v.min(n) } as usize)
+    };
+    let end_exclusive = |raw: &str| -> Option<usize> {
+        let v = index(raw)?;
+        let at = if v < 0 { (n + v).max(0) } else { v.min(n - 1) } as usize;
+        Some((at + 1).min(n as usize))
+    };
+    let (start, end) = match spec.split_once(':') {
+        Some((a, b)) => {
+            let start = if a.trim().is_empty() { 0 } else { start_index(a)? };
+            let end = if b.trim().is_empty() { n as usize } else { end_exclusive(b)? };
+            (start, end)
+        }
+        None => {
+            let at = start_index(spec)?;
+            if at >= n as usize {
+                return Some(String::new());
+            }
+            (at, at + 1)
+        }
+    };
+    if start >= end {
+        return Some(String::new());
+    }
+    Some(chars[start..end].iter().collect())
 }
 
 /// A single square with optional padding spaces on either side.
@@ -473,5 +542,41 @@ mod tests {
         let values = Placeholders { src: "A1", dst: "A1", ..Default::default() };
         let lines = format_template("{src} {{x}} {nope} {B}", "clear", &values, Language::En);
         assert_eq!(text(&lines[0]), "A1 {x} {nope} ");
+    }
+
+    #[test]
+    fn cell_text_slices_include_both_ends_and_padding_works_on_refs() {
+        let values = Placeholders { src: "A1", dst: "D1", cell_text: "Hello World", ..Default::default() };
+        let one = |fmt: &str| text(&format_template(fmt, "copy", &values, Language::En)[0]);
+        assert_eq!(one("{CellText[0:7]}"), "Hello Wo", "[0:7] is the first 8 characters");
+        assert_eq!(one("{CellText[0:4]}"), "Hello");
+        assert_eq!(one("{CellText[2:5]}"), "llo ", "[2:5] includes indexes 2,3,4,5");
+        assert_eq!(one("{CellText[2:6]}"), "llo W");
+        assert_eq!(one("{CellText[:4]}"), "Hello");
+        assert_eq!(one("{CellText[6:]}"), "World");
+        assert_eq!(one("{CellText[-5:]}"), "World");
+        assert_eq!(one("{CellText[0:100]}"), "Hello World");
+        assert_eq!(one("{CellText}"), "Hello World");
+        assert_eq!(one("{CellText[0:7]}..."), "Hello Wo...");
+        assert_eq!(one("{CellText[bad]}"), "{CellText[bad]}", "a malformed slice stays visible");
+        assert_eq!(one("{src:^8}"), "   A1   ", "src padding is centred in 8 characters");
+        assert_eq!(one("{dst:^8}"), "   D1   ");
+        assert_eq!(one("{CellText[0:1]:<5}"), "He   ", "a slice may be padded too");
+    }
+
+    #[test]
+    fn the_copy_default_shows_source_and_destination_and_clear_belongs_to_delete() {
+        let values = Placeholders { src: "A1:B3", dst: "D1:E3", cell_text: "Hello World", ..Default::default() };
+        let lines = format_template(default_template("copy").unwrap(), "copy", &values, Language::En);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(text(&lines[0]), "A1:B3: Copy");
+        assert_eq!(text(&lines[1]), "D1:E3: Paste");
+        let zh = format_template(Language::Zh.tr(default_template("copy").unwrap()), "copy", &values, Language::Zh);
+        assert_eq!(text(&zh[0]), "A1:B3: 复制");
+        assert_eq!(text(&zh[1]), "D1:E3: 粘贴");
+        // With CellText in a custom template, "🖌️" style symbols lose only their variation selector.
+        let lines = format_template("{src:^8}: 📄复制 {CellText[0:7]}...\n{dst:^8}: 📋粘贴", "copy", &values, Language::En);
+        assert!(text(&lines[0]).starts_with(" A1:B3  : 📄复制 Hello Wo..."), "{:?}", text(&lines[0]));
+        assert!(text(&lines[1]).ends_with(": 📋粘贴"));
     }
 }

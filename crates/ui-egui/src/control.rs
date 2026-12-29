@@ -362,12 +362,17 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
                 (
                     "ui.history",
                     "Operation history",
-                    "{} → {open, doc, title, position, total, activeSheet, grouping, steps: [{index, label, state: done|current|redo, ops: [{item, op, sheet, src, dst, A, B, style?, range?, cell?, before?, after?, fromSheet?, fromRange?, cut?, count?}]}]}: the active workbook's undo/redo steps, newest last (index 0 is the initial state). `item` names the display.history template (modify, format, forecolor, backcolor, clear, copy, cut, paste, delete, insert, add, rename); `src`/`dst` are cell/range references, `A`/`B` old/new display (values for modify, style values for format, #RRGGBB or null for forecolor/backcolor); format ops add `style` (Font Size, Font, Bold, ...); paste is preceded by a copy or cut op from its source",
+                    "{} → {open, search, doc, title, position, total, activeSheet, grouping, steps: [{index, label, state: done|current|redo, ops: [{item, op, sheet, src, dst, A, B, cellText, style?, range?, cell?, before?, after?, fromSheet?, fromRange?, cut?, count?}]}]}: the active workbook's undo/redo steps, newest last (index 0 is the initial state); `search` is the history panel's search box text (empty shows every step). `item` names the display.history template (modify, format, forecolor, backcolor, copy, cut, paste, delete, insert, add, rename); `src`/`dst` are cell/range references, `A`/`B` old/new display (values for modify, style values for format, #RRGGBB or null for forecolor/backcolor), `cellText` the source/destination cell text preview; format ops add `style` (Font Size, Font, Bold, ...); a clipboard copy/cut-paste is one copy/cut op with source and destination, clearing cells is a delete op with op clear",
                 ),
                 (
                     "ui.history.toggle",
                     "Show or hide operation history",
                     "{open?: bool} (toggles without it) → ui.history; the tall history button beside the open files draws the panel next to the file list",
+                ),
+                (
+                    "ui.history.search",
+                    "Search history",
+                    "{query: string} fills the operation history's search box (empty shows every step; every whitespace-separated word must appear in a step's label, visible text or operation data, case-insensitive) → ui.history; the box sits under the panel header, level with the file list's Collapse button",
                 ),
                 (
                     "ui.history.go",

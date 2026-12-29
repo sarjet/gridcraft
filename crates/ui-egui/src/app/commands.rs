@@ -489,6 +489,7 @@ impl SheetApp {
             }
             "ui.history" => Ok(self.history_json()),
             "ui.history.toggle" => Ok(self.history_toggle(p.get("open").and_then(Json::as_bool))),
+            "ui.history.search" => Ok(self.history_search(p.get("query").and_then(Json::as_str).unwrap_or(""))),
             "ui.history.go" => {
                 let Some(step) = p.get("step").and_then(Json::as_u64) else {
                     return Some(Err("missing `step` (0 is the initial state)".into()));

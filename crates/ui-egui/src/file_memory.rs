@@ -921,7 +921,8 @@ pub fn default_settings_yaml() -> String {
     yaml.push_str("  #   insert、add、rename；未配置的 item 使用内置默认模板，重复的 item 以最后一条为准。\n");
     yaml.push_str("  #   fmt 的占位符：{src} = 来源单元格/区域，{dst} = 目标或结果单元格/区域/工作表名，\n");
     yaml.push_str("  #   {A} = 旧值（或旧的颜色/样式值），{B} = 新值，{style} = 改变的样式属性名，\n");
-    yaml.push_str("  #   {count} = 涉及的单元格数，{item} = 操作名。\n");
+    yaml.push_str("  #   {count} = 涉及的单元格数，{item} = 操作名，{CellText} = 来源单元格文本，\n");
+    yaml.push_str("  #   可切片 {CellText[0:7]}（下标从 0 起、两端都含：取前 8 个字符；也支持 [:7]、[2:]、[-3:]）。\n");
     yaml.push_str("  #   和行格式一样支持对齐/填充宽度（如 {A:^5}、{B:<3}）；双引号中的 \\n 表示换行，\n");
     yaml.push_str("  #   可以写任意文字和符号（如 ✔️、☑️）。下面注释掉的是内置默认模板（内置默认会按界面\n");
     yaml.push_str("  #   语言翻译）；去掉行首的 # 后按所写内容原样显示，可自行改写文字：\n");
@@ -930,8 +931,8 @@ pub fn default_settings_yaml() -> String {
     yaml.push_str("  #   - {item: forecolor, fmt: \"{src}: ✔️Foreground Color {A} -> {B}\"}\n");
     yaml.push_str("  #   - {item: backcolor, fmt: \"{src}: ☑️Background Color {A} -> {B}\"}\n");
     yaml.push_str("  #   - {item: clear, fmt: \"{src}: Clear\"}\n");
-    yaml.push_str("  #   - {item: copy, fmt: \"{src}: Copy\"}\n");
-    yaml.push_str("  #   - {item: cut, fmt: \"{src}: Cut\"}\n");
+    yaml.push_str("  #   - {item: copy, fmt: \"{src}: Copy\\n{dst}: Paste\"}\n");
+    yaml.push_str("  #   - {item: cut, fmt: \"{src}: Cut\\n{dst}: Paste\"}\n");
     yaml.push_str("  #   - {item: paste, fmt: \"{dst}: Paste\"}\n");
     yaml.push_str("  #   - {item: delete, fmt: \"{src}: Delete\"}\n");
     yaml.push_str("  #   - {item: insert, fmt: \"{src}: Insert\"}\n");
@@ -2980,6 +2981,9 @@ other:
         assert!(template("modify").fmt.contains('\n'), "the modify default shows old and new on two lines: {:?}", template("modify"));
         assert_eq!(template("format").fmt, "Format [{style}]: {A} -> {B}");
         assert_eq!(template("paste").fmt, "{dst}: Paste");
+        assert_eq!(template("copy").fmt, "{src}: Copy\n{dst}: Paste", "a copied range shows its destination line too");
+        assert_eq!(template("cut").fmt, "{src}: Cut\n{dst}: Paste");
+        assert!(yaml.contains("{CellText[0:7]}"), "the default comments document the cell-text slice: {yaml}");
         assert!(template("forecolor").fmt.contains('\u{2714}'), "the forecolor default keeps its check mark: {:?}", template("forecolor"));
         assert!(template("backcolor").fmt.contains('\u{2611}'), "the backcolor default keeps its boxed check mark: {:?}", template("backcolor"));
     }
