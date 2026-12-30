@@ -265,16 +265,21 @@ fn items_put_the_directory_under_the_name_in_gray_and_group_same_directories() {
     let row_gamma = h.get_by_role_and_label(Role::Button, &label(&gamma)).rect();
     assert!(row_beta.bottom() <= row_gamma.top() + 0.5, "gamma (another directory) follows the def group");
 
-    // Each item also has the two icon buttons at its right: new window left of close.
-    let new_button = h.get_by_role_and_label(Role::Button, "Open alpha.xlsx in a new window").rect();
+    // Row controls read left to right: Close, the file name/path area, the favourite star, then
+    // New window at the right edge.
     let close_button = h.get_by_role_and_label(Role::Button, "Close alpha.xlsx").rect();
-    let row_entire = row_alpha.union(new_button).union(close_button);
-    assert!(row_alpha.left() < new_button.left(), "the name area is left of the new-window button");
-    assert!(new_button.right() <= close_button.left() + 0.5, "the new-window button is left of the close icon");
-    assert!(close_button.right() < edge, "the close icon is at the item's right edge, before the sheet");
+    let fav_button = h.get_by_role_and_label(Role::Button, "Add alpha.xlsx to favourites").rect();
+    let new_button = h.get_by_role_and_label(Role::Button, "Open alpha.xlsx in a new window").rect();
+    let row_entire = close_button.union(row_alpha).union(fav_button).union(new_button);
+    assert!(close_button.left() < row_alpha.left(), "the close icon is at the left of the name area: {close_button:?} vs {row_alpha:?}");
+    assert!(close_button.right() <= row_alpha.left() + 0.5, "the name area starts right of the close icon");
+    assert!(row_alpha.right() <= fav_button.left() + 0.5, "the favourite star is right of the name area");
+    assert!(fav_button.right() <= new_button.left() + 0.5, "the new-window button is right of the favourite star");
+    assert!(new_button.right() < edge, "the new-window button is at the item's right edge, before the sheet");
     assert!((new_button.center().y - close_button.center().y).abs() <= 0.5, "both icons share the row's centre line");
+    assert!((fav_button.center().y - close_button.center().y).abs() <= 0.5, "the star shares the row's centre line");
     assert!(row_entire.height() <= 50.0, "the buttons belong to the two-line item: {row_entire:?}");
-    assert!(new_button.width() <= 28.0 && close_button.width() <= 28.0, "the icon buttons are small: {new_button:?} {close_button:?}");
+    assert!(new_button.width() <= 28.0 && close_button.width() <= 28.0 && fav_button.width() <= 28.0, "the icon buttons are small: {new_button:?} {close_button:?}");
     assert!(new_button.right() <= row_entire.right() && close_button.right() <= row_entire.right());
     assert!(paths_in(&h, new_button) >= 3, "the new-window button paints its window-and-plus icon: {}", paths_in(&h, new_button));
     assert!(paths_in(&h, close_button) >= 2, "the close button paints a cross icon: {}", paths_in(&h, close_button));
@@ -547,7 +552,7 @@ fn the_new_window_button_adds_a_window_for_the_workbook_and_opens_history_in_a_n
     let windows_for = |h: &Harness, doc: u64| h.state().session.windows().iter().filter(|w| w.doc_uid == doc).count();
     assert_eq!(windows_for(&h, doc), 1);
 
-    // Another window on an open workbook: the button left of the close icon.
+    // Another window on an open workbook: the new-window button at the right of the row.
     h.get_by_role_and_label(Role::Button, "Open alpha.xlsx in a new window").click();
     h.run_steps(5);
     assert_eq!(windows_for(&h, doc), 2, "an open workbook gets another window on the same document");
@@ -1405,6 +1410,27 @@ fn editing_setting_yaml_is_read_again_on_the_next_file_open() {
     assert!(opened.iter().any(|e| e.path.as_deref().is_some_and(|p| p.ends_with("a.csv")) && e.name == "a (csv)"), "{opened:?}");
     h.get_by_role_and_label(Role::Button, "b (csv)");
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn favourite_rows_read_path_then_unfavourite_then_new_window() {
+    let (h, dir, alpha_label, _beta_label, gamma_label) = file_area_harness("favourite-order");
+    // The favourite row (gamma) has no close/remove button: the path opens the file, then the
+    // controls are Unfavourite and New window, left to right.
+    let row = h.get_by_role_and_label(Role::Button, &gamma_label).rect();
+    let unfav = h.get_by_role_and_label(Role::Button, "Remove gamma.xlsx from favourites").rect();
+    let new_button = h.get_by_role_and_label(Role::Button, "Open gamma.xlsx in a new window").rect();
+    let edge = h.state().grid.rect.expect("the sheet is drawn").left();
+    assert!(row.right() <= unfav.left() + 0.5, "the favourite path/name area is left of Unfavourite: {row:?} vs {unfav:?}");
+    assert!(unfav.right() <= new_button.left() + 0.5, "Unfavourite is left of New window: {unfav:?} vs {new_button:?}");
+    assert!(new_button.right() < edge, "New window is the rightmost control, before the sheet");
+    assert!(h.query_by_role_and_label(Role::Button, "Close gamma.xlsx").is_none(), "a favourite row has no close button");
+    assert!(h.query_by_role_and_label(Role::Button, "Remove gamma.xlsx from history").is_none(), "a favourite row has no history-remove button");
+    // The open row above still reads Close, name, star, New window.
+    let open_close = h.get_by_role_and_label(Role::Button, "Close alpha.xlsx").rect();
+    let open_label = h.get_by_role_and_label(Role::Button, &alpha_label).rect();
+    assert!(open_close.right() <= open_label.left() + 0.5, "open rows keep Close at the left of the name");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

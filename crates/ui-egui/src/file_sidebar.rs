@@ -1713,25 +1713,27 @@ fn file_row(
         pos2(outer.left() + margin.left as f32, outer.top() + margin.top as f32),
         pos2(outer.right() - margin.right as f32, outer.bottom() - margin.bottom as f32),
     );
-    let close_rect = close_tip.map(|_| Rect::from_min_size(pos2(rect.right() - BTN - 2.0, rect.center().y - BTN / 2.0), vec2(BTN, BTN)));
-    let new_rect = match close_rect {
-        Some(c) => Rect::from_min_size(pos2(c.left() - BTN - BTN_GAP, c.top()), vec2(BTN, BTN)),
-        None => Rect::from_min_size(pos2(rect.right() - BTN - 2.0, rect.center().y - BTN / 2.0), vec2(BTN, BTN)),
-    };
+    // Row layout, left to right: the close/remove button (when the kind has one), the file name /
+    // path area (clicking it opens the file), the favourite star (when the kind has one) and the
+    // new-window button at the right edge. Favourite rows therefore read path · unfavourite ·
+    // new window, without a close button.
+    let close_rect = close_tip.map(|_| Rect::from_min_size(pos2(rect.left() + 4.0, rect.center().y - BTN / 2.0), vec2(BTN, BTN)));
+    let new_rect = Rect::from_min_size(pos2(rect.right() - BTN - 2.0, rect.center().y - BTN / 2.0), vec2(BTN, BTN));
     let fav_rect = fav_tip.map(|_| Rect::from_min_size(pos2(new_rect.left() - BTN - BTN_GAP, new_rect.top()), vec2(BTN, BTN)));
     let buttons_left = fav_rect.map(|r| r.left()).unwrap_or(new_rect.left());
-    let label_rect = Rect::from_min_max(rect.min, pos2(buttons_left - 4.0, rect.bottom()));
+    let label_start = close_rect.map(|r| r.right() + 4.0).unwrap_or(rect.left());
+    let label_rect = Rect::from_min_max(pos2(label_start, rect.top()), pos2(buttons_left - 4.0, rect.bottom()));
 
-    let label_resp = ui.interact(label_rect, ui.make_persistent_id(("gridcraft_file_list_row", kind, key)), Sense::click());
-    // An untitled workbook has no path: no tooltip rather than an empty one.
-    let label_resp = if path.is_empty() { label_resp } else { label_resp.on_hover_text(path) };
-    let new_resp = ui.interact(new_rect, ui.make_persistent_id(("gridcraft_file_list_new", kind, key)), Sense::click()).on_hover_text(new_tip);
     let close_resp = close_tip
         .zip(close_rect)
         .map(|(tip, r)| ui.interact(r, ui.make_persistent_id(("gridcraft_file_list_close", kind, key)), Sense::click()).on_hover_text(tip));
+    let label_resp = ui.interact(label_rect, ui.make_persistent_id(("gridcraft_file_list_row", kind, key)), Sense::click());
+    // An untitled workbook has no path: no tooltip rather than an empty one.
+    let label_resp = if path.is_empty() { label_resp } else { label_resp.on_hover_text(path) };
     let fav_resp = fav_tip
         .zip(fav_rect)
         .map(|(tip, r)| ui.interact(r, ui.make_persistent_id(("gridcraft_file_list_fav", kind, key)), Sense::click()).on_hover_text(tip));
+    let new_resp = ui.interact(new_rect, ui.make_persistent_id(("gridcraft_file_list_new", kind, key)), Sense::click()).on_hover_text(new_tip);
     let hovered = label_resp.hovered()
         || new_resp.hovered()
         || close_resp.as_ref().is_some_and(|r| r.hovered())
@@ -1802,7 +1804,8 @@ fn file_row(
         clip.galley(pos2(label_left + DIR_INDENT, top + name_h + gap), d, dim_color);
     }
 
-    // Small icon buttons (no text): the star, the window with a plus, then the optional cross.
+    // Small icon buttons (no text): the optional cross at the left, then the star and the window
+    // with a plus at the right.
     let icon_color = |resp: &egui::Response, hot: Color32| {
         if resp.hovered() || resp.has_focus() {
             hot

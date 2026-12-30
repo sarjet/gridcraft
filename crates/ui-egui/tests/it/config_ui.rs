@@ -136,9 +136,8 @@ fn check_favourite_paint(h: &Harness) -> f32 {
 }
 
 /// Margin [top, right, bottom, left] = [3, 2, 5, 4]: the gap between two items grows by top+bottom
-/// (8 px) and the content starts 4 px further right than with no margin. Returns the no-margin
-/// name's left edge for the later reload comparison.
-fn check_margin(h: &Harness, plain: &Harness, name_left: f32) -> f32 {
+/// (8 px) and the content starts 4 px further right than with no margin.
+fn check_margin(h: &Harness, plain: &Harness, name_left: f32) {
     let favs = h.state().file_favourite_entries();
     let row = h.get_by_role_and_label(Role::Button, &favs[0].label).rect();
     let next = h.get_by_role_and_label(Role::Button, &favs[1].label).rect();
@@ -147,12 +146,21 @@ fn check_margin(h: &Harness, plain: &Harness, name_left: f32) -> f32 {
     let (_, plain_name) = text_in_row(plain, plain_row, "e1.xlsx").expect("plain row paints its name");
     assert!((next.top() - row.bottom() - (next_plain.top() - plain_row.bottom()) - 8.0).abs() <= 0.6, "margin top+bottom adds 8 px of spacing");
     assert!((name_left - plain_name.left() - 4.0).abs() <= 0.6, "margin left shifts the content by 4 px");
-    plain_name.left()
 }
 
-fn check_reload_edit(h: &mut Harness, app_dir: &Path, lib: &Path, plain_left: f32) {
+fn check_reload_edit(h: &mut Harness, app_dir: &Path, lib: &Path) {
     // Editing setting.yaml takes effect while the app runs (no restart): the margin goes away,
     // the directory indentation and colours change, the favourite list empties.
+    let before_label = h.state().file_open_entries()[0].label.clone();
+    // The same file can also be pinned in Favourite with the same formatted label; the open row
+    // is the topmost one.
+    let wanted = before_label.clone();
+    let before_row = h
+        .query_all_by(move |node| node.role() == Role::Button && node.label().is_some_and(|label| label == wanted))
+        .map(|node| node.rect())
+        .min_by(|a, b| a.top().total_cmp(&b.top()))
+        .expect("the open row");
+    let (_, name_before) = text_in_row(h, before_row, "other.xlsx").expect("the open row paints its name before the reload");
     std::fs::write(app_dir.join("setting.yaml"), settings_yaml(lib, "[0, 0, 0, 0]", "[{dir}]", "[60, 120, 2]", ("#ff0000", "#0000ff"), false)).unwrap();
     // No explicit reload call: the 400 ms config poll reads the edit on its own.
     std::thread::sleep(Duration::from_millis(500));
@@ -170,7 +178,7 @@ fn check_reload_edit(h: &mut Harness, app_dir: &Path, lib: &Path, plain_left: f3
     h.run_steps(2);
     let row = h.get_by_role_and_label(Role::Button, &format!("other.xlsx {bare_dir}")).rect();
     let (_, name_after) = text_in_row(h, row, "other.xlsx").expect("the open row paints its name");
-    assert!((name_after.left() - plain_left).abs() <= 0.6, "the left margin is gone after the reload");
+    assert!((name_before.left() - name_after.left() - 4.0).abs() <= 0.6, "the 4 px left margin is gone after the reload");
 }
 
 fn check_reload_command(h: &mut Harness, app_dir: &Path, lib: &Path, dir_text: &str) {
@@ -213,9 +221,9 @@ fn margin_favourite_colours_and_dir_spaces_render_and_reload_from_setting_yaml()
     let mut plain = attached_harness(&plain_dir);
     open_other(&mut plain, &lib);
     plain.run_steps(2);
-    let plain_left = check_margin(&h, &plain, name_left);
+    check_margin(&h, &plain, name_left);
 
-    check_reload_edit(&mut h, &app_dir, &lib, plain_left);
+    check_reload_edit(&mut h, &app_dir, &lib);
     check_reload_command(&mut h, &app_dir, &lib, &dir_text);
 
     let _ = std::fs::remove_dir_all(&root);
