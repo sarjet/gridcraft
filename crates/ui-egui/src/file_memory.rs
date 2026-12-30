@@ -149,18 +149,28 @@ const MAX_MARGIN: u32 = 200;
 pub struct Filespace {
     /// Which side of the sheet the list is docked on.
     pub dock: Dock,
-    /// Collapse the list after this many milliseconds without the pointer in it; 0 keeps it
-    /// open (`hidetime` in seconds in `setting.yaml`; 0 disables the auto-hide).
+    /// Legacy base auto-hide delay in milliseconds (`hidetime` directly under `space` or
+    /// `filespace`): the fallback for both tabs when they do not name their own `hidetime`.
+    /// 0 keeps the sidebar open.
     pub hide_after_ms: u64,
-    /// Space around each list item (`margin` in `setting.yaml`), in logical pixels.
+    /// Legacy base row margin (`margin` directly under `space` or `filespace`), in logical
+    /// pixels.
     pub margin: RowMargin,
-    /// Space around each row of the open-file list (`space.openedfile.margin`).
+    /// Space around each row of the file area (tab1: open files, favourite files and file
+    /// history) (`space.openedfile.margin`).
     pub openedfile: RowMargin,
-    /// Space around each row of the history list (`space.history.margin`).
+    /// Space around each row of the operation history area (tab2) (`space.history.margin`).
     pub history: RowMargin,
-    /// Space around each row of the pinned favourites (`space.favourite.margin`); when the
-    /// setting does not name it, it follows `history`.
+    /// Space around a pinned favourite row (`space.favourite.margin`); when the setting does
+    /// not name it, it follows `openedfile` (the file area's margin).
     pub favourite: RowMargin,
+    /// Auto-hide delay for the file area tab1 in milliseconds (`space.openedfile.hidetime`);
+    /// falls back to `hide_after_ms` when not named. 0 keeps it open.
+    pub openedfile_hide_ms: u64,
+    /// Auto-hide delay for the operation history tab2 in milliseconds
+    /// (`space.history.hidetime`); falls back to `hide_after_ms` when not named. 0 keeps it
+    /// open.
+    pub history_hide_ms: u64,
 }
 
 impl Default for Filespace {
@@ -172,8 +182,19 @@ impl Default for Filespace {
             openedfile: RowMargin::default(),
             history: RowMargin::default(),
             favourite: RowMargin::default(),
+            openedfile_hide_ms: 0,
+            history_hide_ms: 0,
         }
     }
+}
+
+/// What the display layers have said about the tabbed file sidebar while `setting.yaml` is read:
+/// whether a favourite row margin was named explicitly, and the tab-specific auto-hide delays.
+#[derive(Default)]
+struct SpaceParse {
+    favourite_margin_explicit: bool,
+    openedfile_hide: Option<u64>,
+    history_hide: Option<u64>,
 }
 
 /// The operation-history recording options (`local.memory`).
@@ -410,9 +431,7 @@ pub fn parse_settings(text: &str) -> Formats {
     let mut pos = 0;
     let root = parse_block_map(&lines, &mut pos, lines.first().map_or(0, |line| line.0));
     let mut formats = Formats::default();
-    // Whether any layer names `favourite`'s margin directly (rather than inheriting the
-    // history margin or getting it from the legacy `margin` shorthand).
-    let mut favourite_margin_explicit = false;
+    let mut space_parse = SpaceParse::default();
     // The top-level `reload-hint` is the least specific spelling. The top-level `display` block
     // overrides it, then `local.reload-hint` and `local.display` override both, field by field,
     // whatever their order in the file.
@@ -424,16 +443,20 @@ pub fn parse_settings(text: &str) -> Formats {
         apply_memory_config(memory, &mut formats.memory);
     }
     if let Some(display) = last_entry(&root, "display") {
-        apply_display_map(display, &mut formats, &mut favourite_margin_explicit);
+        apply_display_map(display, &mut formats, &mut space_parse);
     }
     if let Some(local) = last_entry(&root, "local").and_then(map_entries) {
-        apply_local_map(&local, &mut formats, &mut favourite_margin_explicit);
+        apply_local_map(&local, &mut formats, &mut space_parse);
     }
-    // A config with `openedfile` and `history` margins but no `favourite` margin gives the
-    // favourite rows the history margin. An explicit `favourite` (or the legacy `margin`
-    // shorthand, which sets all four) keeps what it set.
-    if !favourite_margin_explicit {
-        formats.filespace.favourite = formats.filespace.history;
+    // A tab's own `hidetime` wins; otherwise the legacy `hidetime` directly under `space` or
+    // `filespace` is the fallback for both tabs.
+    let base_hide = formats.filespace.hide_after_ms;
+    formats.filespace.openedfile_hide_ms = space_parse.openedfile_hide.unwrap_or(base_hide);
+    formats.filespace.history_hide_ms = space_parse.history_hide.unwrap_or(base_hide);
+    // A config with `openedfile` but no `favourite` margin gives favourite rows the file area's
+    // margin (tab1 includes favourites). An explicit `favourite` keeps what it set.
+    if !space_parse.favourite_margin_explicit {
+        formats.filespace.favourite = formats.filespace.openedfile;
     }
     formats
 }
@@ -715,7 +738,7 @@ fn parse_flow_sequence_nodes(chars: &[char], start: usize) -> Option<(Vec<Node>,
 /// Apply `local.path`, `local.favourite.list`, `local.reload-hint`, `local.memory`,
 /// `local.display` and the `local.opened` / `local.history` / `local.favourite` row formats to
 /// `formats`.
-fn apply_local_map(local: &[(String, Node)], formats: &mut Formats, favourite_margin_explicit: &mut bool) {
+fn apply_local_map(local: &[(String, Node)], formats: &mut Formats, space_parse: &mut SpaceParse) {
     for (key, node) in local {
         match key.as_str() {
             "opened" | "history" => {
@@ -743,7 +766,7 @@ fn apply_local_map(local: &[(String, Node)], formats: &mut Formats, favourite_ma
     // `local.reload-hint` even when the display block is written above it.
     for (key, node) in local {
         if key == "display" {
-            apply_display_map(node, formats, favourite_margin_explicit);
+            apply_display_map(node, formats, space_parse);
         }
     }
 }
@@ -753,7 +776,7 @@ fn apply_local_map(local: &[(String, Node)], formats: &mut Formats, favourite_ma
 /// merge field by field: a later `filespace`, `space` or `reload-hint` replaces only the fields
 /// it names, while a later `history` sequence replaces the whole template list. A malformed
 /// value changes nothing.
-fn apply_display_map(node: &Node, formats: &mut Formats, favourite_margin_explicit: &mut bool) {
+fn apply_display_map(node: &Node, formats: &mut Formats, space_parse: &mut SpaceParse) {
     let Some(entries) = map_entries(node) else { return };
     // The legacy `filespace` block is the lower-precedence spelling within one display block, so
     // it is applied first, whatever order the two keys appear in, and `space` overrides it field
@@ -781,7 +804,7 @@ fn apply_display_map(node: &Node, formats: &mut Formats, favourite_margin_explic
     }
     for (key, node) in &entries {
         if key == "space" {
-            apply_space(node, &mut formats.filespace, favourite_margin_explicit);
+            apply_space(node, &mut formats.filespace, space_parse);
         }
     }
 }
@@ -802,29 +825,27 @@ fn apply_filespace(node: &Node, filespace: &mut Filespace) {
     }
 }
 
-/// `display.space` / `local.display.space`: the current layout spelling. `dock` and `hidetime`
-/// read as in `filespace`; `openedfile`, `history` and `favourite` each hold a `margin` (or are a
-/// bare margin list), and a `margin` directly under `space` sets the base margin and all three
-/// per-list margins. Later per-list keys win, and `favourite` is marked explicit so it keeps its
-/// own margin instead of following `history`.
-fn apply_space(node: &Node, filespace: &mut Filespace, favourite_margin_explicit: &mut bool) {
+/// `display.space` / `local.display.space`: the current layout spelling. `dock` and the legacy
+/// `hidetime` read as in `filespace`; `openedfile` is the file area (tab1: open files, favourites
+/// and file history) with its own `hidetime` and `margin`, and `history` is the operation
+/// history area (tab2) with its own `hidetime` and `margin`. `favourite` may still override the
+/// favourite rows' margin alone. A `margin` directly under `space` sets the base margin and all
+/// three margins; a `hidetime` directly under `space` is the fallback for both tabs. Later
+/// per-tab keys win, and `favourite` is marked explicit when named.
+fn apply_space(node: &Node, filespace: &mut Filespace, space_parse: &mut SpaceParse) {
     let Some(entries) = map_entries(node) else { return };
     for (key, node) in &entries {
         match key.as_str() {
             "dock" => apply_dock(node, filespace),
             "hidetime" => apply_hidetime(node, filespace),
             "margin" => apply_shared_margin(node, filespace),
-            "openedfile" => {
-                apply_list_margin(node, &mut filespace.openedfile);
-            }
-            "history" => {
-                apply_list_margin(node, &mut filespace.history);
-            }
+            "openedfile" => apply_tab_space(node, &mut filespace.openedfile, &mut space_parse.openedfile_hide),
+            "history" => apply_tab_space(node, &mut filespace.history, &mut space_parse.history_hide),
             "favourite" => {
                 let mut margin = filespace.favourite;
                 if apply_list_margin(node, &mut margin) {
                     filespace.favourite = margin;
-                    *favourite_margin_explicit = true;
+                    space_parse.favourite_margin_explicit = true;
                 }
             }
             _ => {}
@@ -844,12 +865,39 @@ fn apply_dock(node: &Node, filespace: &mut Filespace) {
 /// Read `hidetime` (seconds) into `filespace`; a malformed or non-finite value keeps the earlier
 /// one and the delay is clamped to an hour.
 fn apply_hidetime(node: &Node, filespace: &mut Filespace) {
-    if let Some(value) = scalar_value(node)
-        && let Ok(seconds) = value.trim().parse::<f64>()
-        && seconds.is_finite()
-    {
+    if let Some(ms) = parse_hide_ms(node) {
+        filespace.hide_after_ms = ms;
+    }
+}
+
+/// A `hidetime` scalar in seconds, converted to milliseconds and clamped to an hour; malformed or
+/// non-finite values give `None`.
+fn parse_hide_ms(node: &Node) -> Option<u64> {
+    let value = scalar_value(node)?;
+    let seconds = value.trim().parse::<f64>().ok()?;
+    seconds.is_finite().then(|| {
         let seconds = seconds.clamp(0.0, MAX_HIDE_SECONDS);
-        filespace.hide_after_ms = (seconds * 1000.0).round() as u64;
+        (seconds * 1000.0).round() as u64
+    })
+}
+
+/// One tab block (`space.openedfile` / `space.history`): a mapping with `margin` and/or
+/// `hidetime`, or the bare margin list shorthand. `hide` is only changed when a well-formed
+/// `hidetime` is present; `margin` only when a well-formed margin is present.
+fn apply_tab_space(node: &Node, margin: &mut RowMargin, hide: &mut Option<u64>) {
+    let Some(entries) = map_entries(node) else {
+        apply_list_margin(node, margin);
+        return;
+    };
+    if let Some(node) = last_entry(&entries, "margin")
+        && let Some(parsed) = margin_from_node(node)
+    {
+        *margin = parsed;
+    }
+    if let Some(node) = last_entry(&entries, "hidetime")
+        && let Some(ms) = parse_hide_ms(node)
+    {
+        *hide = Some(ms);
     }
 }
 
@@ -1103,14 +1151,13 @@ pub fn default_settings_yaml() -> String {
     const SAMPLE_COMMENT: &str = r#"# diag.xlsx  [c:\abc], {fn}表示文件名,{e}表示拓展名,{fne}表示文件名.ext,{dir}表示文件目录"#;
     let mut yaml = String::from("display:\n");
     yaml.push_str("  space:\n");
-    yaml.push_str("    dock: left # 已打开的文件这个工作区放左边或右边（left | right）\n");
-    yaml.push_str("    hidetime: 0 # 秒；大于 0 时，鼠标离开文件区这么久后自动收起，移到文件区自动展开（0 不自动收起）\n");
+    yaml.push_str("    dock: left # 文件区（已打开的文件/收藏/历史文件）与操作历史区放左边或右边（left | right）\n");
     yaml.push_str("    openedfile:\n");
-    yaml.push_str("      margin: [0, 0, 0, 0] # 打开的文件列表：每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值\n");
+    yaml.push_str("      hidetime: 0 # 秒；文件区（已打开文件+收藏+历史文件）这么久无鼠标后全部隐藏，只留最右边两个按钮（0 不自动隐藏，移入文件区/点按钮恢复）\n");
+    yaml.push_str("      margin: [0, 0, 0, 0] # 文件区每行四周间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值\n");
     yaml.push_str("    history:\n");
-    yaml.push_str("      margin: [0, 0, 0, 0] # 历史记录列表：每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值\n");
-    yaml.push_str("    favourite:\n");
-    yaml.push_str("      margin: [0, 0, 0, 0] # 收藏夹列表：每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；不写时沿用 history 的间距\n");
+    yaml.push_str("      hidetime: 0 # 秒；操作历史区（tab2）自动隐藏延时（0 不自动隐藏，移入/点按钮恢复）\n");
+    yaml.push_str("      margin: [0, 0, 0, 0] # 操作历史区每行四周间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值\n");
     yaml.push_str("  warning-mdi: true # 设为 false 时不显示打开文件时的警告框（警告仍显示在顶部提示条）\n");
     yaml.push_str("  reload-hint: [100, 400, 3] # 重新加载提示的闪烁：[显示毫秒, 隐藏毫秒, 次数]\n");
     yaml.push_str("  # history: 操作历史面板每一行的显示模板，每项写成 {item: 操作名, fmt: 模板}：\n");
@@ -2675,7 +2722,16 @@ mod tests {
     /// A `Filespace` whose legacy `margin` shorthand set the base margin and all three per-list
     /// margins to the same values.
     fn shared_margin(dock: Dock, hide_after_ms: u64, margin: RowMargin) -> Filespace {
-        Filespace { dock, hide_after_ms, margin, openedfile: margin, history: margin, favourite: margin }
+        Filespace {
+            dock,
+            hide_after_ms,
+            margin,
+            openedfile: margin,
+            history: margin,
+            favourite: margin,
+            openedfile_hide_ms: hide_after_ms,
+            history_hide_ms: hide_after_ms,
+        }
     }
 
     #[test]
@@ -2920,7 +2976,7 @@ local:
     warning-mdi: false
 "#;
         let parsed = parse_settings(text);
-        assert_eq!(parsed.filespace, Filespace { dock: Dock::Right, hide_after_ms: 5000, ..Filespace::default() });
+        assert_eq!(parsed.filespace, Filespace { dock: Dock::Right, hide_after_ms: 5000, openedfile_hide_ms: 5000, history_hide_ms: 5000, ..Filespace::default() });
         assert!(!parsed.warning_mdi);
         assert_eq!(parsed.opened, RowFormat::default(), "an unknown section beside the filespace keeps the row defaults");
 
@@ -2928,7 +2984,7 @@ local:
         assert_eq!(parse_settings("local:\n  display:\n    filespace:\n      dock: left\n").filespace, Filespace::default());
         assert_eq!(
             parse_settings("local:\n  display:\n    filespace:\n      dock: RIGHT\n      hidetime: 0\n").filespace,
-            Filespace { dock: Dock::Right, hide_after_ms: 0, ..Filespace::default() }
+            Filespace { dock: Dock::Right, hide_after_ms: 0, openedfile_hide_ms: 0, history_hide_ms: 0, ..Filespace::default() }
         );
         assert_eq!(parse_settings("local:\n  display:\n    filespace:\n      hidetime: 0.4\n").filespace.hide_after_ms, 400);
         assert_eq!(
@@ -2949,10 +3005,10 @@ local:
         assert_eq!(parse_settings("local:\n  display:\n    filespace:\n      hidetime: NaN\n").filespace.hide_after_ms, 0);
         // Flow mappings, nested in the display block and inline.
         let flow = parse_settings("local: {display: {filespace: {dock: right, hidetime: 2.5}, warning-mdi: false}}");
-        assert_eq!(flow.filespace, Filespace { dock: Dock::Right, hide_after_ms: 2500, ..Filespace::default() });
+        assert_eq!(flow.filespace, Filespace { dock: Dock::Right, hide_after_ms: 2500, openedfile_hide_ms: 2500, history_hide_ms: 2500, ..Filespace::default() });
         assert!(!flow.warning_mdi);
         let block_flow = parse_settings("local:\n  display:\n    filespace: {dock: right, hidetime: 3}\n");
-        assert_eq!(block_flow.filespace, Filespace { dock: Dock::Right, hide_after_ms: 3000, ..Filespace::default() });
+        assert_eq!(block_flow.filespace, Filespace { dock: Dock::Right, hide_after_ms: 3000, openedfile_hide_ms: 3000, history_hide_ms: 3000, ..Filespace::default() });
     }
 
     #[test]
@@ -3024,7 +3080,7 @@ display:
         let flow = parse_settings(
             "display: {filespace: {dock: right, hidetime: 2.5}, warning-mdi: false, reload-hint: [1500, 500, 3]}",
         );
-        assert_eq!(flow.filespace, Filespace { dock: Dock::Right, hide_after_ms: 2500, ..Filespace::default() });
+        assert_eq!(flow.filespace, Filespace { dock: Dock::Right, hide_after_ms: 2500, openedfile_hide_ms: 2500, history_hide_ms: 2500, ..Filespace::default() });
         assert!(!flow.warning_mdi);
         assert_eq!(flow.reload_hint, ReloadHint { on_ms: 1500, off_ms: 500, count: 3 });
 
@@ -3391,14 +3447,13 @@ other:
         let yaml = default_settings_yaml();
         let sample = r#"display:
   space:
-    dock: left # 已打开的文件这个工作区放左边或右边（left | right）
-    hidetime: 0 # 秒；大于 0 时，鼠标离开文件区这么久后自动收起，移到文件区自动展开（0 不自动收起）
+    dock: left # 文件区（已打开的文件/收藏/历史文件）与操作历史区放左边或右边（left | right）
     openedfile:
-      margin: [0, 0, 0, 0] # 打开的文件列表：每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值
+      hidetime: 0 # 秒；文件区（已打开文件+收藏+历史文件）这么久无鼠标后全部隐藏，只留最右边两个按钮（0 不自动隐藏，移入文件区/点按钮恢复）
+      margin: [0, 0, 0, 0] # 文件区每行四周间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值
     history:
-      margin: [0, 0, 0, 0] # 历史记录列表：每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值
-    favourite:
-      margin: [0, 0, 0, 0] # 收藏夹列表：每个列表项四周的间距（逻辑像素）：[上, 右, 下, 左]；不写时沿用 history 的间距
+      hidetime: 0 # 秒；操作历史区（tab2）自动隐藏延时（0 不自动隐藏，移入/点按钮恢复）
+      margin: [0, 0, 0, 0] # 操作历史区每行四周间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值
   warning-mdi: true # 设为 false 时不显示打开文件时的警告框（警告仍显示在顶部提示条）
   reload-hint: [100, 400, 3] # 重新加载提示的闪烁：[显示毫秒, 隐藏毫秒, 次数]
 "#;
@@ -3415,7 +3470,9 @@ other:
         assert!(parse_settings(&yaml).history_formats.is_empty(), "the history templates are only a commented example");
 
         assert_eq!(parse_settings(&yaml).filespace, Filespace::default(), "the default docks left, never auto-hides and has no margins");
-        assert_eq!(parse_settings(&yaml.replace("hidetime: 0", "hidetime: 5")).filespace.hide_after_ms, 5000);
+        let timed = parse_settings(&yaml.replace("hidetime: 0", "hidetime: 5")).filespace;
+        assert_eq!((timed.openedfile_hide_ms, timed.history_hide_ms), (5000, 5000), "each tab's hidetime replaces its 0");
+        assert_eq!(timed.hide_after_ms, 0, "the per-tab delays are used, not the legacy base");
         assert_eq!(parse_settings(&yaml.replace("dock: left", "dock: right")).filespace.dock, Dock::Right);
         assert_eq!(yaml.lines().filter(|line| line.starts_with("    name:")).count(), 3);
         assert_eq!(yaml.lines().filter(|line| line.starts_with("    dir:")).count(), 3);
@@ -3431,15 +3488,17 @@ other:
             parse_settings(&yaml.replace("reload-hint: [100, 400, 3]", "reload-hint: [50, 250, 2]")).reload_hint,
             ReloadHint { on_ms: 50, off_ms: 250, count: 2 }
         );
-        assert_eq!(
-            parse_settings(&yaml.replace(
-                "    openedfile:\n      margin: [0, 0, 0, 0]",
-                "    openedfile:\n      margin: [1, 0, 1, 0]",
-            ))
-            .filespace
-            .openedfile,
-            RowMargin { top: 1, right: 0, bottom: 1, left: 0 }
-        );
+        let tuned = parse_settings(
+            &yaml
+                .replace("    openedfile:\n      hidetime: 0", "    openedfile:\n      hidetime: 5")
+                .replace("      margin: [0, 0, 0, 0] # 文件区", "      margin: [1, 0, 1, 0] # 文件区"),
+        )
+        .filespace;
+        assert_eq!(tuned.openedfile, RowMargin { top: 1, right: 0, bottom: 1, left: 0 });
+        assert_eq!(tuned.openedfile_hide_ms, 5000);
+        assert_eq!(tuned.favourite, tuned.openedfile, "favourites follow the file area margin");
+        assert_eq!(tuned.history, RowMargin::default(), "the operation history margin is separate");
+        assert_eq!(tuned.history_hide_ms, 0);
         assert!(
             yaml.contains("  memory:\n    valid: false # 设为 true 时把各文件的操作历史记录到 memory.yaml\n    maxfile: 5   # 最多记录多少个文件的操作历史\n"),
             "{yaml}"
@@ -4071,84 +4130,106 @@ operations:
     }
 
     #[test]
-    fn display_space_parses_per_list_margins_and_falls_back_to_history() {
+    fn display_space_parses_per_tab_hidetime_and_margins() {
         let space = |yaml: &str| parse_settings(yaml).filespace;
-        // The user's new layout: dock and hidetime as before, plus one margin per list.
+        // The user's current layout: openedfile (file area tab1: open files + favourites + file
+        // history) and history (operation history tab2) each have their own hidetime and margin.
         let text = r#"
 display:
   space:
     dock: right
-    hidetime: 5
     openedfile:
+      hidetime: 5
       margin: [1, 0, 1, 0]
     history:
-      margin: [2, 0, 2, 0]
-    favourite:            # optional; if omitted, inherits history margin
-      margin: [3, 0, 3, 0]
+      hidetime: 5
+      margin: [1, 0, 1, 0]
 "#;
         let parsed = space(text);
         assert_eq!(parsed.dock, Dock::Right);
-        assert_eq!(parsed.hide_after_ms, 5000);
+        assert_eq!(parsed.openedfile_hide_ms, 5000, "file area auto-hide");
+        assert_eq!(parsed.history_hide_ms, 5000, "operation history auto-hide");
         assert_eq!(parsed.openedfile, RowMargin { top: 1, right: 0, bottom: 1, left: 0 });
-        assert_eq!(parsed.history, RowMargin { top: 2, right: 0, bottom: 2, left: 0 });
-        assert_eq!(parsed.favourite, RowMargin { top: 3, right: 0, bottom: 3, left: 0 });
-        assert_eq!(parsed.margin, RowMargin::default(), "per-list margins do not change the base margin");
+        assert_eq!(parsed.history, RowMargin { top: 1, right: 0, bottom: 1, left: 0 });
+        assert_eq!(parsed.favourite, parsed.openedfile, "favourites are part of the file area");
+        assert_eq!(parsed.margin, RowMargin::default(), "per-tab margins do not change the base margin");
+        assert_eq!(parsed.hide_after_ms, 0, "the legacy base delay stays unset when each tab has its own");
 
-        // Without a favourite key the favourite rows follow the history margin.
+        // Independent delays; a missing hidetime falls back to the legacy base `hidetime`.
+        let timers = space("display:\n  space:\n    hidetime: 4\n    openedfile:\n      hidetime: 3\n      margin: [1, 0, 1, 0]\n    history:\n      margin: [2, 0, 2, 0]\n");
+        assert_eq!(timers.openedfile_hide_ms, 3000);
+        assert_eq!(timers.history_hide_ms, 4000);
+        assert_eq!(timers.hide_after_ms, 4000);
+
+        // Favourite rows follow the file area margin unless a favourite margin is written.
         let inherits = space("display:\n  space:\n    openedfile:\n      margin: [1, 0, 1, 0]\n    history:\n      margin: [2, 0, 2, 0]\n");
-        assert_eq!(inherits.openedfile, RowMargin { top: 1, right: 0, bottom: 1, left: 0 });
-        assert_eq!(inherits.favourite, inherits.history);
-        assert_eq!(inherits.favourite, RowMargin { top: 2, right: 0, bottom: 2, left: 0 });
+        assert_eq!(inherits.favourite, RowMargin { top: 1, right: 0, bottom: 1, left: 0 });
+        let explicit = space("display:\n  space:\n    openedfile:\n      margin: [1, 0, 1, 0]\n    favourite:\n      margin: [3, 0, 3, 0]\n");
+        assert_eq!(explicit.favourite, RowMargin { top: 3, right: 0, bottom: 3, left: 0 });
 
-        // A bare list is shorthand for {margin: [...]}; other keys in a list mapping are ignored.
-        let shorthand = space("display:\n  space:\n    openedfile: [4, 0, 4, 0]\n    history: {margin: [5, 0, 5, 0], other: [9]}\n");
+        // A bare list is shorthand for {margin: [...]}; other keys in a tab mapping are ignored.
+        let shorthand = space("display:\n  space:\n    openedfile: [4, 0, 4, 0]\n    history: {margin: [5, 0, 5, 0], other: [9], hidetime: 2}\n");
         assert_eq!(shorthand.openedfile, RowMargin { top: 4, right: 0, bottom: 4, left: 0 });
         assert_eq!(shorthand.history, RowMargin { top: 5, right: 0, bottom: 5, left: 0 });
-        assert_eq!(shorthand.favourite, shorthand.history);
+        assert_eq!(shorthand.history_hide_ms, 2000);
+        assert_eq!(shorthand.openedfile_hide_ms, 0);
 
+
+    }
+
+    #[test]
+    fn display_space_parses_flow_local_and_malformed_tab_settings() {
+        let space = |yaml: &str| parse_settings(yaml).filespace;
         // Flow mappings, nested and inline.
         let flow = space(
-            "display: {space: {dock: right, hidetime: 2.5, openedfile: {margin: [1, 2]}, history: [3], favourite: {margin: [4, 5, 6, 7]}}}\n",
+            "display: {space: {dock: right, openedfile: {margin: [1, 2], hidetime: 1.5}, history: [3], favourite: {margin: [4, 5, 6, 7]}}}\n",
         );
         assert_eq!(flow.dock, Dock::Right);
-        assert_eq!(flow.hide_after_ms, 2500);
+        assert_eq!(flow.openedfile_hide_ms, 1500);
         assert_eq!(flow.openedfile, RowMargin { top: 1, right: 2, bottom: 1, left: 2 });
         assert_eq!(flow.history, RowMargin { top: 3, right: 3, bottom: 3, left: 3 });
         assert_eq!(flow.favourite, RowMargin { top: 4, right: 5, bottom: 6, left: 7 });
 
-        // local.display.space works the same way and overrides the top-level block field by field.
+        // local.display.space overrides the top-level block field by field.
         let local = space(
-            "display:\n  space:\n    dock: right\n    openedfile:\n      margin: [1, 0, 1, 0]\nlocal:\n  display:\n    space:\n      history:\n        margin: [7, 0, 7, 0]\n",
+            "display:\n  space:\n    dock: right\n    openedfile:\n      hidetime: 2\n      margin: [1, 0, 1, 0]\nlocal:\n  display:\n    space:\n      history:\n        hidetime: 7\n        margin: [7, 0, 7, 0]\n",
         );
         assert_eq!(local.dock, Dock::Right);
+        assert_eq!(local.openedfile_hide_ms, 2000);
+        assert_eq!(local.history_hide_ms, 7000);
         assert_eq!(local.openedfile, RowMargin { top: 1, right: 0, bottom: 1, left: 0 });
         assert_eq!(local.history, RowMargin { top: 7, right: 0, bottom: 7, left: 0 });
-        assert_eq!(local.favourite, local.history);
+        assert_eq!(local.favourite, local.openedfile);
 
         // Malformed values leave their own field alone without disturbing the other keys.
         let bad = space(
-            "display:\n  space:\n    dock: sideways\n    hidetime: soon\n    openedfile: wide\n    history:\n      margin: [1, 2, 3]\n    favourite: {margin: nope}\n",
+            "display:\n  space:\n    dock: sideways\n    hidetime: soon\n    openedfile:\n      hidetime: never\n      margin: wide\n    history:\n      hidetime: 1e999\n      margin: [1, 2, 3]\n    favourite: {margin: nope}\n",
         );
         assert_eq!(bad, Filespace::default());
-        let partial = space("display:\n  space:\n    openedfile:\n      margin: [6, 0, 6, 0]\n    history:\n      margin: [1, 2, 3]\n");
+        let partial = space("display:\n  space:\n    openedfile:\n      hidetime: 2\n      margin: [6, 0, 6, 0]\n    history:\n      margin: [1, 2, 3]\n");
         assert_eq!(partial.openedfile, RowMargin { top: 6, right: 0, bottom: 6, left: 0 });
+        assert_eq!(partial.openedfile_hide_ms, 2000);
         assert_eq!(partial.history, RowMargin::default(), "a malformed margin count is the default zeros");
+        assert_eq!(partial.history_hide_ms, 0);
     }
 
     #[test]
     fn display_space_overrides_legacy_filespace_and_keeps_it_working() {
-        // The legacy filespace block still sets dock, hidetime and the shared margin, which also
-        // sets all three per-list margins; the space block then overrides them per list.
+        // The legacy filespace block still sets dock, hidetime and the shared margin (which sets
+        // all three margins); the space block then overrides them per tab. The legacy hidetime is
+        // the fallback delay for both tabs.
         let parsed = parse_settings(
             "display:\n  filespace:\n    dock: right\n    hidetime: 5\n    margin: [1, 2]\n  space:\n    history:\n      margin: [7, 0, 7, 0]\n",
         )
         .filespace;
         assert_eq!(parsed.dock, Dock::Right);
         assert_eq!(parsed.hide_after_ms, 5000);
+        assert_eq!(parsed.openedfile_hide_ms, 5000);
+        assert_eq!(parsed.history_hide_ms, 5000);
         assert_eq!(parsed.margin, RowMargin { top: 1, right: 2, bottom: 1, left: 2 });
         assert_eq!(parsed.openedfile, RowMargin { top: 1, right: 2, bottom: 1, left: 2 });
         assert_eq!(parsed.history, RowMargin { top: 7, right: 0, bottom: 7, left: 0 });
-        assert_eq!(parsed.favourite, parsed.history, "favourite follows the overridden history margin");
+        assert_eq!(parsed.favourite, parsed.openedfile, "favourite follows the file area margin");
 
         // Within one display block the legacy filespace loses to space whatever order they appear
         // in, field by field.
@@ -4160,12 +4241,12 @@ display:
             assert_eq!(parsed.dock, Dock::Right, "{text}");
             assert_eq!(parsed.openedfile, RowMargin { top: 2, right: 0, bottom: 2, left: 0 }, "{text}");
             assert_eq!(parsed.history, RowMargin { top: 1, right: 0, bottom: 1, left: 0 }, "{text}");
-            assert_eq!(parsed.favourite, parsed.history, "{text}");
+            assert_eq!(parsed.favourite, parsed.openedfile, "{text}");
         }
 
         // defaults < top display.filespace < top display.space < local.display.filespace <
-        // local.display.space: a local legacy filespace margin sets the shared margin, then a
-        // local space history margin overrides only history.
+        // local.display.space. A local legacy filespace margin sets the shared margin, then a
+        // local space history margin overrides only the operation history area.
         let layered = parse_settings(
             "display:\n  space:\n    dock: right\n    openedfile:\n      margin: [1, 0, 1, 0]\n    history:\n      margin: [2, 0, 2, 0]\nlocal:\n  display:\n    filespace:\n      margin: [5, 0, 5, 0]\n    space:\n      history:\n        margin: [6, 0, 6, 0]\n",
         )
@@ -4173,7 +4254,16 @@ display:
         assert_eq!(layered.margin, RowMargin { top: 5, right: 0, bottom: 5, left: 0 });
         assert_eq!(layered.openedfile, RowMargin { top: 5, right: 0, bottom: 5, left: 0 });
         assert_eq!(layered.history, RowMargin { top: 6, right: 0, bottom: 6, left: 0 });
-        assert_eq!(layered.favourite, layered.history);
+        assert_eq!(layered.favourite, layered.openedfile);
+
+        // The legacy base hidetime is only a fallback for a tab that did not name its own; a
+        // later legacy layer does not replace an explicit per-tab delay from an earlier layer.
+        let timers = parse_settings(
+            "display:\n  space:\n    openedfile:\n      hidetime: 3\nlocal:\n  display:\n    filespace:\n      hidetime: 5\n",
+        )
+        .filespace;
+        assert_eq!(timers.openedfile_hide_ms, 3000);
+        assert_eq!(timers.history_hide_ms, 5000);
     }
 
     #[test]

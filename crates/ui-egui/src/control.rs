@@ -331,7 +331,7 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
                 (
                     "ui.fileList",
                     "Open and history files",
-                    "{} → {attached, opened: [{doc, path, label, name, dir, active, dirty}], history: [{path, label, name, dir}], favourite: [...], settings: {opened, history, favourite, warningMdi, historyFormats, reloadHint, paths, filespace: {dock, hidetime, width, margin, openedfile, history, favourite}, memory: {valid, maxfile}}, operationRecords: [{path, steps}], error, collapsed, hint: {name, dir}|null, hintPath}: the left file list, read from memory.yaml/setting.yaml; rows are grouped by directory and each has a name line and a gray dir line. `collapsed` is the compact form: the open-files list, the vertical Operation history button and the operation history panel stay; the file History and Favourite lists hide. `operationRecords` lists the files with recorded operation history in memory.yaml (`operations`, most recently used first) and how many steps each holds",
+                    "{} → {attached, opened: [{doc, path, label, name, dir, active, dirty}], history: [{path, label, name, dir}], favourite: [...], settings: {opened, history, favourite, warningMdi, historyFormats, reloadHint, paths, filespace: {dock, hidetime, openedfileHidetime, historyHidetime, width, margin, openedfile, history, favourite}, memory: {valid, maxfile}}, operationRecords: [{path, steps}], activeTab: files|history, error, collapsed, hint: {name, dir}|null, hintPath}: the tabbed sidebar, read from memory.yaml/setting.yaml; rows are grouped by directory and each has a name line and a gray dir line. The sidebar has two equal-height tab buttons in a vertical rail at its far right: tab1 `files` (file area: opened files, file history and favourites together) and tab2 `history` (operation history); only the selected tab's content is shown (`activeTab`). `collapsed` hides ALL content to that tab rail (only the two tab buttons remain, at the window's right edge when docked right) while keeping `activeTab`; the remembered width is not changed. `settings.filespace.openedfile` is tab1's row margin and `openedfileHidetime` its auto-hide delay; `history` is tab2's row margin and `historyHidetime` its auto-hide delay (seconds; 0 never hides); `favourite` follows `openedfile` unless set explicitly; `hidetime` is the legacy base fallback. `operationRecords` lists the files with recorded operation history in memory.yaml (`operations`, most recently used first) and how many steps each holds",
                 ),
                 (
                     "ui.fileList.open",
@@ -352,27 +352,27 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
                 (
                     "ui.fileList.toggle",
                     "Collapse or expand the file list",
-                    "{collapsed?: bool} (toggles without it) → the file list; folded, the file bar shows Open files, the vertical Operation history button and the Expand file list button while the file History and Favourite lists hide. A manual fold stays while the pointer rests in the compact pane and opens when the pointer leaves and comes back",
+                    "{collapsed?: bool} (toggles without it) → the file list; true hides ALL sidebar content to the vertical tab rail, leaving only the two equal-height tab buttons (文件区 tab1 / 操作历史 tab2) at the far right; false shows the active tab again (or set the tab with ui.history.toggle). Moving the pointer into the rail opens the active tab; clicking a tab button selects it (or hides/shows the active one)",
                 ),
                 (
                     "ui.fileList.reloadConfig",
                     "Reload setting.yaml",
-                    "{} re-reads setting.yaml and memory.yaml now (templates, display.space dock/hidetime and per-list margins, local.memory valid/maxfile, favourite list and colours, reload-hint, history, favourite, width, operations) → the file list",
+                    "{} re-reads setting.yaml and memory.yaml now (templates, display.space dock and the openedfile/history tab hidetime+margin, local.memory valid/maxfile, favourite list and colours, reload-hint, history, favourite, width, operations) → the file list",
                 ),
                 (
                     "ui.history",
                     "Operation history",
-                    "{} → {open, search, doc, title, position, total, activeSheet, grouping, archived, steps: [{index, label, state: done|current|redo, ops: [{item, op, sheet, src, dst, A, B, cellText, style?, range?, cell?, before?, after?, fromSheet?, fromRange?, cut?, count?}]}]}: the active workbook's undo/redo steps, newest last (index 0 is the initial state); `search` is the history panel's search box text (empty shows every step); `archived` is how many earlier-session records of the active file (memory.yaml `operations`, shown as view-only rows below the live steps) exist. `item` names the display.history template (modify, format, forecolor, backcolor, copy, cut, paste, delete, insert, add, rename); `src`/`dst` are cell/range references, `A`/`B` old/new display (values for modify, style values for format, #RRGGBB or null for forecolor/backcolor), `cellText` the source/destination cell text preview; format ops add `style` (Font Size, Font, Bold, ...); a clipboard copy/cut-paste is one copy/cut op with source and destination, clearing cells is a delete op with op clear",
+                    "{} → {open, search, doc, title, position, total, activeSheet, grouping, archived, steps: [{index, label, state: done|current|redo, ops: [{item, op, sheet, src, dst, A, B, cellText, style?, range?, cell?, before?, after?, fromSheet?, fromRange?, cut?, count?}]}]}: the active workbook's undo/redo steps, newest last (index 0 is the initial state); `open` is whether the operation history tab (tab2) is selected; `search` is its search box text (empty shows every step); `archived` is how many earlier-session records of the active file (memory.yaml `operations`, shown as view-only rows below the live steps) exist. `item` names the display.history template (modify, format, forecolor, backcolor, copy, cut, paste, delete, insert, add, rename); `src`/`dst` are cell/range references, `A`/`B` old/new display (values for modify, style values for format, #RRGGBB or null for forecolor/backcolor), `cellText` the source/destination cell text preview; format ops add `style` (Font Size, Font, Bold, ...); a clipboard copy/cut-paste is one copy/cut op with source and destination, clearing cells is a delete op with op clear",
                 ),
                 (
                     "ui.history.toggle",
                     "Show or hide operation history",
-                    "{open?: bool} (toggles without it) → ui.history; the tall history button beside the open files draws the panel next to the file list",
+                    "{open?: bool} (toggles without it) → ui.history; selects the operation history tab (tab2, open: true) or the file area tab (tab1, open: false; this also clears the history search) and expands the sidebar if it was hidden to its tab rail. The tab buttons sit in the vertical rail at the far right of the sidebar: file area above operation history, both the same height",
                 ),
                 (
                     "ui.history.search",
                     "Search history",
-                    "{query: string} fills the operation history's search box (empty shows every step; every whitespace-separated word must appear in a step's label, visible text or operation data, case-insensitive; matches live and archived rows) → ui.history; the box sits in the panel's header row, level with the file list's Collapse button",
+                    "{query: string} fills the operation history tab's search box (empty shows every step; every whitespace-separated word must appear in a step's label, visible text or operation data, case-insensitive; matches live and archived rows) → ui.history; the box sits in tab2's header row, level with the file area's Collapse button on tab1",
                 ),
                 (
                     "ui.history.go",

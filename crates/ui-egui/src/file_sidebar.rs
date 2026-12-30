@@ -21,7 +21,6 @@ use serde_json::{Value as Json, json};
 
 use crate::SheetApp;
 use crate::file_memory::{self, Dock, Formats, Memory};
-use crate::history_panel::{TOGGLE_GAP, TOGGLE_W};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens};
 
@@ -33,6 +32,16 @@ const BTN: f32 = 26.0;
 const BTN_GAP: f32 = 2.0;
 const PAD_X: f32 = 8.0;
 const DIR_INDENT: f32 = 10.0;
+/// Width of one vertical tab button in the right-hand tab rail.
+const TAB_W: f32 = 30.0;
+/// Both tab buttons (file area tab1 and operation history tab2) have this same height.
+const TAB_H: f32 = 120.0;
+/// Gap between the two tab buttons.
+const TAB_GAP: f32 = 6.0;
+/// Gap between the shown tab's content and the tab rail.
+const TAB_RAIL_GAP: f32 = 4.0;
+/// Width of the collapsed sidebar, which shows only the two tab buttons.
+const RAIL_W: f32 = TAB_W + 12.0;
 /// At most this many steps are remembered per file in `memory.yaml` (`operations`); older steps
 /// are dropped when a new one would go past the cap.
 const MAX_RECORDED_STEPS: usize = 100;
@@ -984,15 +993,29 @@ impl SheetApp {
         }
     }
 
-    /// Folds the file list into its compact form (open files, history button and operation
-    /// history stay; the file History and Favourite lists hide), or opens it again; `None` toggles.
+    /// Hides the whole sidebar to its tab rail (both tabs' content hidden; only the two tab
+    /// buttons remain at the far right), or shows the active tab again; `None` toggles.
     pub fn file_list_toggle(&mut self, collapsed: Option<bool>) -> Json {
-        self.file_list.collapsed = collapsed.unwrap_or(!self.file_list.collapsed);
-        // A manual fold stays while the pointer rests in the compact pane and opens when the
-        // pointer leaves and comes back; a manual open starts the auto-hide countdown afresh.
-        self.file_list.pointer_inside_at = None;
-        self.file_list.collapse_hold = self.file_list.collapsed;
+        let next = collapsed.unwrap_or(!self.file_list.collapsed);
+        self.file_list.collapsed = next;
+        // A manual hide stays while the pointer rests in the tab rail and opens when the pointer
+        // leaves and comes back; a manual show starts the active tab's auto-hide countdown afresh.
+        self.file_list.pointer_inside_at = if next { None } else { Some(crate::monotonic_ms()) };
+        self.file_list.collapse_hold = next;
         self.file_list_json()
+    }
+
+    /// Makes the right-hand tab rail show the operation history area (`history: true`, tab2) or
+    /// the file area (`history: false`, tab1), expanding the sidebar if it was hidden to the rail.
+    /// `ui.history.toggle` uses this; switching away from the operation history clears its search.
+    pub fn show_sidebar_tab(&mut self, history: bool) {
+        self.history_panel.open = history;
+        if !history {
+            self.history_panel.search.clear();
+        }
+        self.file_list.collapsed = false;
+        self.file_list.collapse_hold = false;
+        self.file_list.pointer_inside_at = Some(crate::monotonic_ms());
     }
 
     /// `ui.fileList`: open rows, history rows, the formats in effect and connection state.
@@ -1033,6 +1056,8 @@ impl SheetApp {
                 "filespace": {
                     "dock": self.file_list.formats.filespace.dock.id(),
                     "hidetime": self.file_list.formats.filespace.hide_after_ms as f64 / 1000.0,
+                    "openedfileHidetime": self.file_list.formats.filespace.openedfile_hide_ms as f64 / 1000.0,
+                    "historyHidetime": self.file_list.formats.filespace.history_hide_ms as f64 / 1000.0,
                     "width": self.file_list.width,
                     "margin": [self.file_list.formats.filespace.margin.top, self.file_list.formats.filespace.margin.right,
                                self.file_list.formats.filespace.margin.bottom, self.file_list.formats.filespace.margin.left],
@@ -1047,6 +1072,7 @@ impl SheetApp {
             },
             "error": self.file_list.error,
             "collapsed": self.file_list.collapsed,
+            "activeTab": if self.history_panel.open { "history" } else { "files" },
             "operationRecords": self.file_list.operations.iter().map(|r| json!({
                 "path": r.path, "steps": r.steps.len(),
             })).collect::<Vec<_>>(),
@@ -1131,8 +1157,11 @@ enum Action {
     Forget { path: String },
     /// The star button of an item: star a file (append it to the favourites) or unstar it.
     ToggleFavourite { path: String },
-    /// The tall history button beside the open files: open or close the operation history panel.
-    ToggleHistory,
+    /// A tab button in the right-hand rail: select the file area (tab1) or the operation
+    /// history area (tab2); clicking the already active tab hides or shows the sidebar.
+    Tab { history: bool },
+    /// The collapse control in the file area header: hide the sidebar to its tab rail.
+    Collapse,
 }
 
 /// What one row's pointer interaction reported.
@@ -1176,12 +1205,16 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
         app.file_list.collapse_hold = false;
         return;
     }
-    // `hidetime`: after that long without the pointer in the pane, fold the file bar into its
-    // compact form — the open-files area and the vertical history button stay, the file History
-    // and Favourite lists hide. Moving the pointer into the file area opens it fully again. A
-    // manual fold (the collapse button) stays folded while the pointer rests in the compact pane
-    // and opens when the pointer leaves and comes back.
-    let hide_after_ms = app.file_list.formats.filespace.hide_after_ms;
+    // One tabbed sidebar on the side `dock` names: the file area (tab1: open files, favourites
+    // and file history) or the operation history area (tab2). Both tabs have their own auto-hide
+    // delay (`space.openedfile.hidetime` / `space.history.hidetime`); when it expires the whole
+    // content hides and only the two tab buttons remain at the far right. Moving the pointer into
+    // the tab rail (or clicking a tab button) shows the active tab again. A manual hide (collapse
+    // button, active tab button or command) stays while the pointer rests in the rail and opens
+    // when the pointer leaves and comes back.
+    let space = app.file_list.formats.filespace;
+    let history_active = app.history_panel.open;
+    let hide_after_ms = if history_active { space.history_hide_ms } else { space.openedfile_hide_ms };
     let now = crate::monotonic_ms();
     let pointer_inside = ui.ctx().pointer_latest_pos().is_some_and(|pos| app.file_list.pane_rect.is_some_and(|rect| rect.contains(pos)));
     if !pointer_inside {
@@ -1211,240 +1244,103 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             }
         }
     }
-    // In the folded form the file History and Favourite lists are hidden; the open-files area,
-    // the vertical history button and the operation history panel stay visible.
-    let compact = app.file_list.collapsed;
-    let t = Tokens::get(ui.ctx());
-    let lang = app.ui.language;
-    let open_entries = app.file_open_entries();
-    let history_entries = app.file_history_entries();
-    let favourite_entries = app.file_favourite_entries();
-    let error = app.file_list.error.clone();
-    let mut actions: Vec<Action> = Vec::new();
-    let mut hovered: Option<Preview> = None;
-    let mut toggle_collapse = false;
-    let mut rows: Vec<(Rect, Preview)> = Vec::new();
-    let favourite_keys: HashSet<String> = favourite_entries.iter().map(|e| app.key_of(&e.path)).collect();
-    // Spacing per list (`display.space.openedfile` / `history` / `favourite`; the earlier
-    // `filespace.margin` fills all three).
-    let space = app.file_list.formats.filespace;
-    let open_margin = space.openedfile;
-    let history_margin = space.history;
-    let fav_margin = space.favourite;
-
+    let collapsed = app.file_list.collapsed;
     let dock_right = space.dock == Dock::Right;
-    let panel = if dock_right { egui::Panel::right(("gridcraft_file_list", true)) } else { egui::Panel::left(("gridcraft_file_list", false)) };
-    let response = panel
-        .resizable(true)
-        .default_size(app.file_list.width)
-        .frame(egui::Frame::NONE.fill(t.ribbon).inner_margin(egui::Margin::symmetric(10, 8)))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(lang.tr("Files")).font(theme::ui_bold(13.0)).color(t.text));
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let (glyph, tip) = if compact { ("»", lang.tr("Expand file list")) } else { ("«", lang.tr("Collapse file list")) };
-                    if chevron_button(ui, glyph, tip, tip).clicked() {
-                        toggle_collapse = true;
-                    }
-                });
-            });
-            ui.add_space(2.0);
-            egui::ScrollArea::vertical().id_salt("gridcraft_file_list_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                if let Some(error) = &error {
-                    ui.add(egui::Label::new(RichText::new(error).font(theme::ui_font(11.5)).color(t.danger)).wrap());
-                    ui.add_space(4.0);
-                }
-                section_heading(ui, lang.tr("Open files"));
-                // The open rows leave a narrow column on their right for the tall history button.
-                let left = ui.cursor().min.x;
-                let full_w = ui.available_width();
-                let row_w = (full_w - TOGGLE_W - TOGGLE_GAP).max(100.0);
-                let section_top = ui.cursor().min.y;
-                if open_entries.is_empty() {
-                    empty_note(ui, lang.tr("No open files"));
-                }
-                for e in &open_entries {
-                    let key = e.path.as_deref().map(|p| app.key_of(p)).unwrap_or_else(|| format!("\u{0}untitled-{}", e.doc));
-                    let path = e.path.as_deref().unwrap_or("");
-                    let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
-                    let close_tip = lang.tr_fill("Close {file}", &[("file", &e.name)]);
-                    // A workbook without a file yet has nothing to pin.
-                    let favourited = e.path.as_deref().is_some_and(|p| favourite_keys.contains(&app.key_of(p)));
-                    let fav_tip = e.path.as_ref().map(|_| {
-                        if favourited {
-                            lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)])
-                        } else {
-                            lang.tr_fill("Add {file} to favourites", &[("file", &e.name)])
-                        }
-                    });
-                    let preview = preview_of_entry(&e.name, e.dir.as_deref(), e.path.as_deref());
-                    let clicks = file_row(
-                        ui,
-                        "open",
-                        &key,
-                        &e.name,
-                        e.dir.as_deref(),
-                        path,
-                        &e.label,
-                        e.active,
-                        &new_tip,
-                        Some(&close_tip),
-                        fav_tip.as_deref(),
-                        favourited,
-                        row_w,
-                        open_margin,
-                        None,
-                        None,
-                    );
-                    rows.push((clicks.rect, preview.clone()));
-                    if clicks.hovered {
-                        hovered = Some(preview);
-                    }
-                    if clicks.close {
-                        actions.push(Action::CloseOpen { doc: e.doc });
-                    } else if clicks.new_window {
-                        if let Some(path) = &e.path {
-                            actions.push(Action::OpenInNewWindow { path: path.clone() });
-                        }
-                    } else if clicks.favourite {
-                        if let Some(path) = &e.path {
-                            actions.push(Action::ToggleFavourite { path: path.clone() });
-                        }
-                    } else if clicks.label {
-                        actions.push(Action::ActivateOpen { doc: e.doc });
-                    }
-                }
-                let section_bottom = ui.cursor().min.y.max(section_top + ROW_H);
-                let toggle_rect = Rect::from_min_max(pos2(left + row_w + TOGGLE_GAP, section_top), pos2(left + full_w, section_bottom));
-                let history_open = app.history_panel.open;
-                let history_tip = lang.tr(if history_open { "Hide operation history" } else { "Show operation history" });
-                if crate::history_panel::toggle_button(ui, toggle_rect, history_open, lang.tr("Operation history"), history_tip) {
-                    actions.push(Action::ToggleHistory);
-                }
+    let t = Tokens::get(ui.ctx());
+    let mut actions: Vec<Action> = Vec::new();
+    let mut rows: Vec<(Rect, Preview)> = Vec::new();
+    let mut hovered: Option<Preview> = None;
 
-                // Folded: only the open files and the history button are shown. The file History
-                // and Favourite lists come back when the bar is expanded.
-                if !compact {
-                    section_divider(ui, t.ribbon_border);
-                    section_heading(ui, lang.tr("History"));
-                    if history_entries.is_empty() {
-                        empty_note(ui, lang.tr("No file history yet."));
-                    }
-                    for e in &history_entries {
-                        let key = app.key_of(&e.path);
-                        let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
-                        let close_tip = lang.tr_fill("Remove {file} from history", &[("file", &e.name)]);
-                        let favourited = favourite_keys.contains(&app.key_of(&e.path));
-                        let fav_tip = if favourited {
-                            lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)])
-                        } else {
-                            lang.tr_fill("Add {file} to favourites", &[("file", &e.name)])
-                        };
-                        let preview = preview_of_entry(&e.name, e.dir.as_deref(), Some(&e.path));
-                        let clicks = file_row(
-                            ui,
-                            "history",
-                            &key,
-                            &e.name,
-                            e.dir.as_deref(),
-                            &e.path,
-                            &e.label,
-                            false,
-                            &new_tip,
-                            Some(&close_tip),
-                            Some(&fav_tip),
-                            favourited,
-                            ui.available_width(),
-                            history_margin,
-                            None,
-                            None,
-                        );
-                        rows.push((clicks.rect, preview.clone()));
-                        if clicks.hovered {
-                            hovered = Some(preview);
-                        }
-                        if clicks.close {
-                            actions.push(Action::Forget { path: e.path.clone() });
-                        } else if clicks.new_window {
-                            actions.push(Action::OpenInNewWindow { path: e.path.clone() });
-                        } else if clicks.favourite {
-                            actions.push(Action::ToggleFavourite { path: e.path.clone() });
-                        } else if clicks.label {
-                            actions.push(Action::OpenInCurrent { path: e.path.clone() });
-                        }
-                    }
-
-                    // Favourites sit at the very bottom, after the whole history section (not mixed
-                    // into it or adjacent to the open rows).
-                    section_divider(ui, t.ribbon_border);
-                    section_heading(ui, lang.tr("Favourite"));
-                    if favourite_entries.is_empty() {
-                        empty_note(ui, lang.tr("No favourite files yet."));
-                    }
-                    for e in &favourite_entries {
-                        let key = app.key_of(&e.path);
-                        let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
-                        // Files pinned by setting.yaml's favourite.list carry no unstar button: they
-                        // are removed by editing that list, not by memory.yaml.
-                        let fav_tip = (!e.from_config).then(|| lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)]));
-                        let preview = preview_of_entry(&e.name, e.dir.as_deref(), Some(&e.path));
-                        let clicks = file_row(
-                            ui,
-                            "favourite",
-                            &key,
-                            &e.name,
-                            e.dir.as_deref(),
-                            &e.path,
-                            &e.label,
-                            false,
-                            &new_tip,
-                            None,
-                            fav_tip.as_deref(),
-                            true,
-                            ui.available_width(),
-                            fav_margin,
-                            configured_colour(e.font_color),
-                            configured_colour(e.back_color),
-                        );
-                        rows.push((clicks.rect, preview.clone()));
-                        if clicks.hovered {
-                            hovered = Some(preview);
-                        }
-                        if clicks.new_window {
-                            actions.push(Action::OpenInNewWindow { path: e.path.clone() });
-                        } else if clicks.favourite {
-                            actions.push(Action::ToggleFavourite { path: e.path.clone() });
-                        } else if clicks.label {
-                            actions.push(Action::OpenInCurrent { path: e.path.clone() });
-                        }
-                    }
-                }
+    if collapsed {
+        let panel = if dock_right {
+            egui::Panel::right(("gridcraft_file_list_collapsed", true))
+        } else {
+            egui::Panel::left(("gridcraft_file_list_collapsed", false))
+        };
+        let response = panel
+            .exact_size(RAIL_W)
+            .frame(egui::Frame::NONE.fill(t.ribbon).inner_margin(egui::Margin::symmetric(6, 8)))
+            .show(ui, |ui| {
+                let rail = ui.available_rect_before_wrap();
+                // Register the rail's area so the panel keeps its full height and width.
+                ui.allocate_rect(rail, Sense::hover());
+                tab_rail_at(app, ui, rail, history_active, true, &mut actions);
             });
-        });
-    app.file_list.pane_rect = Some(response.response.rect);
-    // Remember the pane's width when it changes: a drag settles it, and the debounce below writes
-    // it to memory.yaml (save_file_memory does too on exit).
-    let drawn_width = response.response.rect.width();
-    if (drawn_width - app.file_list.width).abs() > 0.5 {
-        app.file_list.width = drawn_width;
-        app.file_list.width_changed_at = Some(crate::monotonic_ms());
+        app.file_list.pane_rect = Some(response.response.rect);
+    } else {
+        let panel = if dock_right {
+            egui::Panel::right(("gridcraft_file_list", true))
+        } else {
+            egui::Panel::left(("gridcraft_file_list", false))
+        };
+        let response = panel
+            .resizable(true)
+            .default_size(app.file_list.width)
+            .frame(egui::Frame::NONE.fill(t.ribbon).inner_margin(egui::Margin::symmetric(10, 8)))
+            .show(ui, |ui| {
+                let inner = ui.available_rect_before_wrap();
+                // Register the full inner area so the resizable panel keeps its remembered width
+                // instead of shrinking to the widgets' minimum size.
+                ui.allocate_rect(inner, Sense::hover());
+                let rail = Rect::from_min_max(pos2(inner.right() - TAB_W, inner.top()), inner.max);
+                let content = Rect::from_min_max(inner.min, pos2(rail.left() - TAB_RAIL_GAP, inner.bottom()));
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(content).layout(egui::Layout::top_down(Align::Min)),
+                    |ui| {
+                        if history_active {
+                            crate::history_panel::show_content(app, ui);
+                        } else {
+                            file_area_content(app, ui, &mut actions, &mut rows, &mut hovered);
+                        }
+                    },
+                );
+                tab_rail_at(app, ui, rail, history_active, false, &mut actions);
+            });
+        app.file_list.pane_rect = Some(response.response.rect);
+        // Remember the pane's width when it changes: a drag settles it, and the debounce below
+        // writes it to memory.yaml (save_file_memory does too on exit). The collapsed rail does
+        // not touch the remembered width.
+        let drawn_width = response.response.rect.width();
+        if (drawn_width - app.file_list.width).abs() > 0.5 {
+            app.file_list.width = drawn_width;
+            app.file_list.width_changed_at = Some(crate::monotonic_ms());
+        }
     }
     app.file_list.row_previews = rows;
 
-    if toggle_collapse {
-        app.file_list.collapsed = !app.file_list.collapsed;
-        if app.file_list.collapsed {
-            // A manual fold stays while the pointer rests in the compact pane (it opens when the
-            // pointer leaves and comes back).
-            app.file_list.collapse_hold = true;
-            app.file_list.pointer_inside_at = None;
-        } else {
-            app.file_list.collapse_hold = false;
-            app.file_list.pointer_inside_at = Some(crate::monotonic_ms());
-        }
-    }
+    let now = crate::monotonic_ms();
     for action in actions {
         match action {
+            Action::Tab { history } => {
+                let was_collapsed = app.file_list.collapsed;
+                let same = history == app.history_panel.open;
+                if same {
+                    if was_collapsed {
+                        // Clicking the active tab while hidden shows it again.
+                        app.file_list.collapsed = false;
+                        app.file_list.collapse_hold = false;
+                        app.file_list.pointer_inside_at = Some(now);
+                    } else {
+                        // Clicking the active tab hides the content, leaving the two tab buttons.
+                        app.file_list.collapsed = true;
+                        app.file_list.collapse_hold = true;
+                        app.file_list.pointer_inside_at = None;
+                    }
+                } else {
+                    app.history_panel.open = history;
+                    if !history {
+                        app.history_panel.search.clear();
+                    }
+                    app.file_list.collapsed = false;
+                    app.file_list.collapse_hold = false;
+                    app.file_list.pointer_inside_at = Some(now);
+                }
+            }
+            Action::Collapse => {
+                app.file_list.collapsed = true;
+                app.file_list.collapse_hold = true;
+                app.file_list.pointer_inside_at = None;
+            }
             Action::OpenInCurrent { path } => {
                 if let Err(e) = app.file_list_open_in_current(&path) {
                     app.alert(e);
@@ -1474,11 +1370,6 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                     app.alert(e);
                 }
             }
-            Action::ToggleHistory => {
-                if let Err(e) = app.run("ui.history.toggle", json!({})) {
-                    app.alert(e);
-                }
-            }
         }
     }
     app.sync_file_memory();
@@ -1497,12 +1388,261 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(left.ceil() as u64));
         }
     }
-    // The open rows were built above: the active one is the fallback preview of the status bar,
-    // so this frame does not build them a second time.
-    let preview = hovered.or_else(|| open_entries.iter().find(|e| e.active).map(|e| preview_of_entry(&e.name, e.dir.as_deref(), e.path.as_deref())));
+    // The active file is the fallback preview of the status bar; a hovered file row overrides it.
+    let preview = hovered.or_else(|| {
+        app.file_open_entries().iter().find(|e| e.active).map(|e| preview_of_entry(&e.name, e.dir.as_deref(), e.path.as_deref()))
+    });
     app.file_list.hint_name = preview.as_ref().map(|(name, _, _)| name.clone());
     app.file_list.hint_dir = preview.as_ref().and_then(|(_, dir, _)| dir.clone());
     app.file_list.hint_path = preview.and_then(|(_, _, path)| path);
+}
+
+/// Draws the two equal-height vertical tab buttons at `rail`: file area (tab1) above operation
+/// history (tab2). Clicking a tab selects it; clicking the active tab toggles the sidebar.
+fn tab_rail_at(app: &mut SheetApp, ui: &mut Ui, rail: Rect, history_active: bool, collapsed: bool, actions: &mut Vec<Action>) {
+    let lang = app.ui.language;
+    let dark = ui.visuals().dark_mode;
+    let files_tip = lang.tr(if !history_active && !collapsed { "Hide file area" } else { "Show file area" });
+    let history_tip = lang.tr(if history_active && !collapsed { "Hide operation history" } else { "Show operation history" });
+    let files_rect = Rect::from_min_size(rail.min, vec2(TAB_W, TAB_H));
+    let history_rect = Rect::from_min_size(pos2(rail.left(), rail.top() + TAB_H + TAB_GAP), vec2(TAB_W, TAB_H));
+    let name = lang.tr("File area");
+    if tab_button(ui, files_rect, ui.make_persistent_id("gridcraft_tab_files"), !history_active, name, files_tip, Icon::Folder, dark) {
+        actions.push(Action::Tab { history: false });
+    }
+    let name = lang.tr("Operation history");
+    if tab_button(ui, history_rect, ui.make_persistent_id("gridcraft_tab_history"), history_active, name, history_tip, Icon::Clock, dark) {
+        actions.push(Action::Tab { history: true });
+    }
+}
+
+/// One vertical tab button of the right rail: a folder (file area) or clock (operation history)
+/// icon above the rotated label, highlighted while its tab is active. Both tabs use the same
+/// fixed size so they read as a pair.
+#[allow(clippy::too_many_arguments)]
+fn tab_button(ui: &mut Ui, rect: Rect, id: egui::Id, selected: bool, name: &str, tip: &str, icon: Icon, dark: bool) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let resp = ui.interact(rect, id, Sense::click());
+    let hot = resp.hovered() || resp.has_focus();
+    let bg = if selected {
+        t.accent.gamma_multiply(if dark { 0.30 } else { 0.16 })
+    } else if hot {
+        t.hover
+    } else {
+        t.ribbon_border.gamma_multiply(0.35)
+    };
+    let corner = egui::CornerRadius::same(5);
+    ui.painter().rect_filled(rect, corner, bg);
+    if selected {
+        ui.painter().rect_stroke(rect.shrink(0.5), corner, Stroke::new(1.0, t.accent), StrokeKind::Inside);
+    } else if resp.has_focus() {
+        ui.painter().rect_stroke(rect.shrink(0.5), corner, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+    }
+    let color = if selected { t.accent } else if hot { t.text } else { t.text_dim };
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(pos2(rect.center().x, rect.top() + 18.0), vec2(14.0, 14.0)),
+        icon,
+        color,
+    );
+    let galley = ui.painter().layout_no_wrap(name.to_string(), theme::ui_bold(11.0), color);
+    let center = pos2(rect.center().x, rect.top() + 30.0 + (rect.height() - 36.0) / 2.0);
+    let shape = egui::epaint::TextShape::new(center, galley, color)
+        .with_angle_and_anchor(-std::f32::consts::FRAC_PI_2, Align2::CENTER_CENTER);
+    ui.painter().add(shape);
+    if hot {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, name));
+    resp.on_hover_text(tip).clicked()
+}
+
+/// Draws the file area tab (tab1): the header with the collapse control, then Open files, file
+/// History and Favourite. All three lists use the file area's margin
+/// (`space.openedfile.margin`); favourite rows may override it with `space.favourite.margin`.
+fn file_area_content(
+    app: &mut SheetApp,
+    ui: &mut Ui,
+    actions: &mut Vec<Action>,
+    rows: &mut Vec<(Rect, Preview)>,
+    hovered: &mut Option<Preview>,
+) {
+    let t = Tokens::get(ui.ctx());
+    let lang = app.ui.language;
+    let error = app.file_list.error.clone();
+    let open_entries = app.file_open_entries();
+    let history_entries = app.file_history_entries();
+    let favourite_entries = app.file_favourite_entries();
+    let space = app.file_list.formats.filespace;
+    let open_margin = space.openedfile;
+    let fav_margin = space.favourite;
+    let favourite_keys: HashSet<String> = favourite_entries.iter().map(|e| app.key_of(&e.path)).collect();
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(lang.tr("Files")).font(theme::ui_bold(13.0)).color(t.text));
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            let tip = lang.tr("Collapse file list");
+            if chevron_button(ui, "«", tip, tip).clicked() {
+                actions.push(Action::Collapse);
+            }
+        });
+    });
+    ui.add_space(2.0);
+    egui::ScrollArea::vertical().id_salt("gridcraft_file_list_scroll").auto_shrink([false, false]).show(ui, |ui| {
+        if let Some(error) = &error {
+            ui.add(egui::Label::new(RichText::new(error).font(theme::ui_font(11.5)).color(t.danger)).wrap());
+            ui.add_space(4.0);
+        }
+        section_heading(ui, lang.tr("Open files"));
+        if open_entries.is_empty() {
+            empty_note(ui, lang.tr("No open files"));
+        }
+        for e in &open_entries {
+            let key = e.path.as_deref().map(|p| app.key_of(p)).unwrap_or_else(|| format!("\u{0}untitled-{}", e.doc));
+            let path = e.path.as_deref().unwrap_or("");
+            let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
+            let close_tip = lang.tr_fill("Close {file}", &[("file", &e.name)]);
+            // A workbook without a file yet has nothing to pin.
+            let favourited = e.path.as_deref().is_some_and(|p| favourite_keys.contains(&app.key_of(p)));
+            let fav_tip = e.path.as_ref().map(|_| {
+                if favourited {
+                    lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)])
+                } else {
+                    lang.tr_fill("Add {file} to favourites", &[("file", &e.name)])
+                }
+            });
+            let preview = preview_of_entry(&e.name, e.dir.as_deref(), e.path.as_deref());
+            let clicks = file_row(
+                ui,
+                "open",
+                &key,
+                &e.name,
+                e.dir.as_deref(),
+                path,
+                &e.label,
+                e.active,
+                &new_tip,
+                Some(&close_tip),
+                fav_tip.as_deref(),
+                favourited,
+                ui.available_width(),
+                open_margin,
+                None,
+                None,
+            );
+            rows.push((clicks.rect, preview.clone()));
+            if clicks.hovered {
+                *hovered = Some(preview);
+            }
+            if clicks.close {
+                actions.push(Action::CloseOpen { doc: e.doc });
+            } else if clicks.new_window {
+                if let Some(path) = &e.path {
+                    actions.push(Action::OpenInNewWindow { path: path.clone() });
+                }
+            } else if clicks.favourite {
+                if let Some(path) = &e.path {
+                    actions.push(Action::ToggleFavourite { path: path.clone() });
+                }
+            } else if clicks.label {
+                actions.push(Action::ActivateOpen { doc: e.doc });
+            }
+        }
+
+        section_divider(ui, t.ribbon_border);
+        section_heading(ui, lang.tr("History"));
+        if history_entries.is_empty() {
+            empty_note(ui, lang.tr("No file history yet."));
+        }
+        for e in &history_entries {
+            let key = app.key_of(&e.path);
+            let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
+            let close_tip = lang.tr_fill("Remove {file} from history", &[("file", &e.name)]);
+            let favourited = favourite_keys.contains(&app.key_of(&e.path));
+            let fav_tip = if favourited {
+                lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)])
+            } else {
+                lang.tr_fill("Add {file} to favourites", &[("file", &e.name)])
+            };
+            let preview = preview_of_entry(&e.name, e.dir.as_deref(), Some(&e.path));
+            let clicks = file_row(
+                ui,
+                "history",
+                &key,
+                &e.name,
+                e.dir.as_deref(),
+                &e.path,
+                &e.label,
+                false,
+                &new_tip,
+                Some(&close_tip),
+                Some(&fav_tip),
+                favourited,
+                ui.available_width(),
+                open_margin,
+                None,
+                None,
+            );
+            rows.push((clicks.rect, preview.clone()));
+            if clicks.hovered {
+                *hovered = Some(preview);
+            }
+            if clicks.close {
+                actions.push(Action::Forget { path: e.path.clone() });
+            } else if clicks.new_window {
+                actions.push(Action::OpenInNewWindow { path: e.path.clone() });
+            } else if clicks.favourite {
+                actions.push(Action::ToggleFavourite { path: e.path.clone() });
+            } else if clicks.label {
+                actions.push(Action::OpenInCurrent { path: e.path.clone() });
+            }
+        }
+
+        // Favourites sit at the very bottom, after the whole history section (not mixed into it
+        // or adjacent to the open rows).
+        section_divider(ui, t.ribbon_border);
+        section_heading(ui, lang.tr("Favourite"));
+        if favourite_entries.is_empty() {
+            empty_note(ui, lang.tr("No favourite files yet."));
+        }
+        for e in &favourite_entries {
+            let key = app.key_of(&e.path);
+            let new_tip = lang.tr_fill("Open {file} in a new window", &[("file", &e.name)]);
+            // Files pinned by setting.yaml's favourite.list carry no unstar button: they are
+            // removed by editing that list, not by memory.yaml.
+            let fav_tip = (!e.from_config).then(|| lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)]));
+            let preview = preview_of_entry(&e.name, e.dir.as_deref(), Some(&e.path));
+            let clicks = file_row(
+                ui,
+                "favourite",
+                &key,
+                &e.name,
+                e.dir.as_deref(),
+                &e.path,
+                &e.label,
+                false,
+                &new_tip,
+                None,
+                fav_tip.as_deref(),
+                true,
+                ui.available_width(),
+                fav_margin,
+                configured_colour(e.font_color),
+                configured_colour(e.back_color),
+            );
+            rows.push((clicks.rect, preview.clone()));
+            if clicks.hovered {
+                *hovered = Some(preview);
+            }
+            if clicks.new_window {
+                actions.push(Action::OpenInNewWindow { path: e.path.clone() });
+            } else if clicks.favourite {
+                actions.push(Action::ToggleFavourite { path: e.path.clone() });
+            } else if clicks.label {
+                actions.push(Action::OpenInCurrent { path: e.path.clone() });
+            }
+        }
+    });
 }
 
 fn section_heading(ui: &mut Ui, text: &str) {

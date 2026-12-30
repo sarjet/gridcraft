@@ -290,13 +290,11 @@ impl SheetApp {
             if self.ui.status_bar {
                 tabs::status_bar(self, ui);
             }
-            // The open-file/history list sits to the left of the sheet, under the formula bar and
-            // above the status bar. It draws nothing unless the desktop shell attached
-            // memory.yaml/setting.yaml (see file_sidebar).
+            // The tabbed sidebar (file area tab1 and operation history area tab2 with their two
+            // equal-height tab buttons in the right rail) sits on the side `dock` names, under
+            // the formula bar and above the status bar. It draws nothing unless the desktop shell
+            // attached memory.yaml/setting.yaml (see file_sidebar).
             crate::file_sidebar::show(self, ui);
-            // The operation history panel sits next to the file list, on the sheet side, when
-            // the history button beside the open files is on.
-            crate::history_panel::show(self, ui);
             tabs::sheet_tabs(self, ui);
             pivot_pane::show(self, ui);
             panes::show(self, ui);

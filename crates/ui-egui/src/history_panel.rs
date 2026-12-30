@@ -1,29 +1,23 @@
-//! The operation history panel: the active workbook's undo/redo steps, newest first, with the
-//! cells and ranges each step changed. Clicking a step restores the workbook to that step (undo
-//! or redo, however many steps away it is). The panel opens from the tall, narrow history button
-//! on the right of the open-files list ([`crate::file_sidebar`]) and sits next to the file list,
-//! on the sheet side.
+//! The operation history area (tab2 of the tabbed sidebar): the active workbook's undo/redo steps,
+//! newest first, with the cells and ranges each step changed. Clicking a step restores the
+//! workbook to that step (undo or redo, however many steps away it is). [`crate::file_sidebar`]
+//! owns the sidebar panel, the two equal-height tab buttons in the right-hand rail and the file
+//! area (tab1); this module draws tab2's content into the content rectangle it is given.
 //!
 //! The step descriptions come from the engine's `history.steps` query; this module only lays them
 //! out. The step list is cached per (document, revision, undo length, redo length), because
 //! comparing the undo snapshots is work the engine should do only when the history changed.
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
-use egui::{Align, Align2, Color32, CornerRadius, CursorIcon, Key, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align, Color32, CursorIcon, Key, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use gridcraft_engine::core::{CellRef, RangeRef};
 use serde_json::Value as Json;
 
-use crate::file_memory::Dock;
+use crate::file_memory::RowMargin;
 use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens};
 use crate::SheetApp;
 
-/// Width of the vertical history button inside the file list.
-pub const TOGGLE_W: f32 = 26.0;
-/// Gap between the open-file rows and the vertical history button.
-pub const TOGGLE_GAP: f32 = 4.0;
-/// Default width of the history panel.
-const PANEL_W: f32 = 330.0;
 const PAD_X: f32 = 7.0;
 const PAD_Y: f32 = 4.0;
 const LINE_GAP: f32 = 1.0;
@@ -122,10 +116,10 @@ impl SheetApp {
 
     /// `ui.history.toggle`: opens, closes or (with no `open`) flips the panel.
     pub fn history_toggle(&mut self, open: Option<bool>) -> Json {
-        self.history_panel.open = open.unwrap_or(!self.history_panel.open);
-        if !self.history_panel.open {
-            self.history_panel.search.clear();
-        }
+        // The operation history is tab2 of the sidebar: selecting it shows it, and selecting the
+        // file area (open: false) switches back to tab1.
+        let history = open.unwrap_or(!self.history_panel.open);
+        self.show_sidebar_tab(history);
         self.history_json()
     }
 
@@ -425,35 +419,23 @@ fn accessible_text(header: &str, lines: &[Line], tag: &str) -> String {
     out
 }
 
-/// Draws the history panel when it is open. Does nothing while the file list is not attached
-/// (tests without memory, web, embedded hosts).
-pub fn show(app: &mut SheetApp, ui: &mut Ui) {
-    if !app.history_panel.open || !app.file_list.attached() {
+/// Draws the operation history area's content (tab2) into `ui`, the content rectangle of the
+/// tabbed sidebar. The sidebar's right-hand tab rail and the file area are drawn by
+/// [`crate::file_sidebar`]; `ui` is only this tab's rectangle.
+pub fn show_content(app: &mut SheetApp, ui: &mut Ui) {
+    if !app.file_list.attached() {
         return;
     }
     let t = Tokens::get(ui.ctx());
     let dark = ui.visuals().dark_mode;
     let lang = app.ui.language;
-    let dock_right = app.file_list.formats().filespace.dock == Dock::Right;
     let data = steps(app);
     let title = app.session.active().map(|d| d.display_title()).unwrap_or_default();
-    let panel = if dock_right {
-        egui::Panel::right(("gridcraft_history_panel", true))
-    } else {
-        egui::Panel::left(("gridcraft_history_panel", false))
-    };
+    let row_margin = app.file_list.formats().filespace.history;
     let mut close = false;
     let mut jump: Option<u64> = None;
-    panel
-        .resizable(true)
-        .default_size(PANEL_W)
-        .min_size(220.0)
-        .max_size(620.0)
-        .frame(egui::Frame::NONE.fill(t.ribbon).inner_margin(egui::Margin::symmetric(10, 8)))
-        .show(ui, |ui| {
-            // One header row: title, the history search box, its clear button and the panel close
-            // button. It is level with the file list's "Collapse file list" button, so the search
-            // box sits at the same height as that button.
+    // One header row: title, the history search box, its clear button and the panel close
+    // button. It sits at the same height as the file area's "Collapse file list" button.
             let search_hint = lang.tr("Search history");
             let mut clear_search = false;
             ui.horizontal(|ui| {
@@ -683,6 +665,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                         dark,
                         reveal_current && p.is_current,
                         p.archived,
+                        row_margin,
                     );
                     if !p.archived {
                         row_ids.push(id);
@@ -712,12 +695,11 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                     ui.memory_mut(|m| m.request_focus(row_ids[next]));
                 }
             }
-        });
     // The jump's reveal is done once the current row has been drawn.
     app.history_panel.reveal_current = false;
     if close {
-        app.history_panel.open = false;
-        app.history_panel.search.clear();
+        // Closing the operation history returns to the file area tab (tab1).
+        app.show_sidebar_tab(false);
     }
     if let Some(step) = jump
         && let Err(e) = app.run("ui.history.go", serde_json::json!({"step": step}))
@@ -742,9 +724,11 @@ fn history_row(
     dark: bool,
     reveal: bool,
     archived: bool,
+    margin: RowMargin,
 ) -> bool {
     let t = Tokens::get(ui.ctx());
-    let text_w = (width - PAD_X * 2.0 - 4.0).max(24.0);
+    let inner_w = (width - margin.left as f32 - margin.right as f32).max(24.0);
+    let text_w = (inner_w - PAD_X * 2.0 - 4.0).max(24.0);
     let fade = if redo { 0.55 } else if archived { 0.74 } else { 1.0 };
     // The state badge sits on the right of the header line; reserve room for it so wrapped
     // header text never runs under it.
@@ -762,7 +746,14 @@ fn history_row(
         jobs.push(ui.painter().layout_job(line_job(line, text_w, fade)));
     }
     let height = PAD_Y * 2.0 + header_h + jobs.iter().skip(1).map(|g| LINE_GAP + g.size().y).sum::<f32>();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height.max(24.0)), Sense::hover());
+    let (outer, _) = ui.allocate_exact_size(
+        vec2(width, height.max(24.0) + margin.top as f32 + margin.bottom as f32),
+        Sense::hover(),
+    );
+    let rect = Rect::from_min_max(
+        pos2(outer.left() + margin.left as f32, outer.top() + margin.top as f32),
+        pos2(outer.right() - margin.right as f32, outer.bottom() - margin.bottom as f32),
+    );
     let resp = ui.interact(rect, id, if archived { Sense::hover() } else { Sense::click() });
     if reveal {
         // After a jump the history list scrolls the current row back into view ("visible focus").
@@ -819,41 +810,4 @@ fn history_row(
         ui.ctx().set_cursor_icon(if current { CursorIcon::Default } else { CursorIcon::PointingHand });
     }
     !archived && (resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))))
-}
-
-/// The tall, narrow history button drawn to the right of the open files: a clock icon and the
-/// rotated label, highlighted while the panel is open. Returns whether it was clicked.
-pub fn toggle_button(ui: &mut Ui, rect: Rect, open: bool, name: &str, tip: &str) -> bool {
-    let t = Tokens::get(ui.ctx());
-    let resp = ui.interact(rect, ui.make_persistent_id("gridcraft_history_toggle"), Sense::click());
-    let hot = resp.hovered() || resp.has_focus();
-    let bg = if open {
-        t.accent.gamma_multiply(if ui.visuals().dark_mode { 0.30 } else { 0.16 })
-    } else if hot {
-        t.hover
-    } else {
-        t.ribbon_border.gamma_multiply(0.35)
-    };
-    let corner = CornerRadius::same(5);
-    ui.painter().rect_filled(rect, corner, bg);
-    if open {
-        ui.painter().rect_stroke(rect.shrink(0.5), corner, Stroke::new(1.0, t.accent), StrokeKind::Inside);
-    } else if resp.has_focus() {
-        ui.painter().rect_stroke(rect.shrink(0.5), corner, Stroke::new(1.5, t.accent), StrokeKind::Inside);
-    }
-    let color = if open { t.accent } else if hot { t.text } else { t.text_dim };
-    let icon_center = pos2(rect.center().x, rect.top() + 14.0);
-    icons::paint(ui.painter(), Rect::from_center_size(icon_center, vec2(14.0, 14.0)), Icon::Clock, color);
-    if rect.height() >= 62.0 {
-        let galley = ui.painter().layout_no_wrap(name.to_string(), theme::ui_bold(11.0), color);
-        let center = pos2(rect.center().x, rect.top() + 28.0 + (rect.height() - 34.0) / 2.0);
-        let shape = egui::epaint::TextShape::new(center, galley, color)
-            .with_angle_and_anchor(-std::f32::consts::FRAC_PI_2, Align2::CENTER_CENTER);
-        ui.painter().add(shape);
-    }
-    if hot {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, name));
-    resp.on_hover_text(tip).clicked()
 }

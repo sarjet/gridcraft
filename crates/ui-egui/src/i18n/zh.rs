@@ -675,6 +675,9 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Red Border" => "红色边框",
         // Operation history panel and the reload hint in the status bar.
         "Operation history" => "操作历史",
+        "File area" => "文件区",
+        "Show file area" => "显示文件区",
+        "Hide file area" => "隐藏文件区",
         "Close operation history" => "关闭操作历史",
         "Show operation history" => "显示操作历史",
         "Hide operation history" => "隐藏操作历史",
