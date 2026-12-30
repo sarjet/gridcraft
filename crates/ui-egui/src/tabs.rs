@@ -481,11 +481,19 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
                 ui.add(egui::Label::new(rich).selectable(false));
             };
             ui.horizontal_centered(|ui| {
-                let mode = match app.session.mode {
-                    gridcraft_engine::Mode::Ready => "Ready",
-                    gridcraft_engine::Mode::Enter => "Enter",
-                    gridcraft_engine::Mode::Edit => "Edit",
-                    gridcraft_engine::Mode::Point => "Point",
+                let now = crate::monotonic_ms();
+                // A user Save that found the workbook unchanged does not write the file; its
+                // Ready slot says "Same" for a moment instead.
+                let save_same_left = app.save_unchanged_hint_left(now);
+                let mode = if save_same_left.is_some() {
+                    "Same"
+                } else {
+                    match app.session.mode {
+                        gridcraft_engine::Mode::Ready => "Ready",
+                        gridcraft_engine::Mode::Enter => "Enter",
+                        gridcraft_engine::Mode::Edit => "Edit",
+                        gridcraft_engine::Mode::Point => "Point",
+                    }
                 };
                 // The open-files list's item under the pointer (else the active workbook): the
                 // file name left of Ready, the directory right of it. The status bar runs across
@@ -513,12 +521,19 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
                     dir_preview = dir.as_deref();
                     full_path = path.as_ref();
                 }
-                text(ui, egui::RichText::new(app.ui.language.tr(mode)).font(theme::ui_font(12.5)).color(t.text_dim));
+                text(
+                    ui,
+                    egui::RichText::new(app.ui.language.tr(mode))
+                        .font(theme::ui_font(12.5))
+                        .color(if save_same_left.is_some() { t.accent } else { t.text_dim }),
+                );
+                if let Some(left) = save_same_left {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(left.ceil().max(1.0) as u64));
+                }
                 // A file saved by another program while this workbook was clean: the status bar's
                 // path slot right of Ready shows "Reloaded <file>" on a green background, blinking
                 // `reload-hint: [on, off, count]` times. Between the flashes the ordinary path
                 // preview shows again.
-                let now = crate::monotonic_ms();
                 app.reload_watch.schedule_repaint(ui.ctx(), now);
                 let reload_hint = app.reload_watch.hint_visible(now).map(|file| {
                     app.ui.language.tr_fill("Reloaded {file}", &[("file", file)])

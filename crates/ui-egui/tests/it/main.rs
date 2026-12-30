@@ -114,6 +114,7 @@ mod quick_analysis_button;
 mod ref_edit;
 mod ribbon_layout;
 mod right_to_left;
+mod save_unchanged;
 mod scroll_position;
 mod scrollbar_column_fill;
 mod selection;

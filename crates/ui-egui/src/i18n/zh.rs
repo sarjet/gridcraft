@@ -296,6 +296,7 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Pareto" => "排列图",
         "Cumulative %" => "累积百分比",
         "Ready" => "就绪",
+        "Same" => "相同",
         "Enter" => "输入",
         "Edit" => "编辑",
         "Point" => "指向",

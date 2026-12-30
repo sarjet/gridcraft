@@ -39,6 +39,7 @@ impl SheetApp {
             backstage: None,
             message: None,
             toast: None,
+            save_unchanged_at: None,
             file_list: file_sidebar::FileList::default(),
             history_panel: crate::history_panel::HistoryPanel::default(),
             reload_watch: crate::reload_watch::ReloadWatch::default(),

@@ -34,8 +34,6 @@ const PAD_X: f32 = 8.0;
 const DIR_INDENT: f32 = 10.0;
 /// Width of one vertical tab button in the right-hand tab rail.
 const TAB_W: f32 = 30.0;
-/// Both tab buttons (file area tab1 and operation history tab2) have this same height.
-const TAB_H: f32 = 120.0;
 /// Gap between the two tab buttons.
 const TAB_GAP: f32 = 6.0;
 /// Gap between the shown tab's content and the tab rail.
@@ -1058,6 +1056,8 @@ impl SheetApp {
                     "hidetime": self.file_list.formats.filespace.hide_after_ms as f64 / 1000.0,
                     "openedfileHidetime": self.file_list.formats.filespace.openedfile_hide_ms as f64 / 1000.0,
                     "historyHidetime": self.file_list.formats.filespace.history_hide_ms as f64 / 1000.0,
+                    "openedfileHeight": self.file_list.formats.filespace.openedfile_height,
+                    "historyHeight": self.file_list.formats.filespace.history_height,
                     "width": self.file_list.width,
                     "margin": [self.file_list.formats.filespace.margin.top, self.file_list.formats.filespace.margin.right,
                                self.file_list.formats.filespace.margin.bottom, self.file_list.formats.filespace.margin.left],
@@ -1397,15 +1397,18 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     app.file_list.hint_path = preview.and_then(|(_, _, path)| path);
 }
 
-/// Draws the two equal-height vertical tab buttons at `rail`: file area (tab1) above operation
-/// history (tab2). Clicking a tab selects it; clicking the active tab toggles the sidebar.
+/// Draws the two vertical tab buttons at `rail`: file area (tab1) above operation history
+/// (tab2). Each button's height comes from `display.space.openedfile.height` /
+/// `display.space.history.height`; clicking a tab selects it and clicking the active tab toggles
+/// the sidebar.
 fn tab_rail_at(app: &mut SheetApp, ui: &mut Ui, rail: Rect, history_active: bool, collapsed: bool, actions: &mut Vec<Action>) {
     let lang = app.ui.language;
     let dark = ui.visuals().dark_mode;
+    let space = app.file_list.formats.filespace;
     let files_tip = lang.tr(if !history_active && !collapsed { "Hide file area" } else { "Show file area" });
     let history_tip = lang.tr(if history_active && !collapsed { "Hide operation history" } else { "Show operation history" });
-    let files_rect = Rect::from_min_size(rail.min, vec2(TAB_W, TAB_H));
-    let history_rect = Rect::from_min_size(pos2(rail.left(), rail.top() + TAB_H + TAB_GAP), vec2(TAB_W, TAB_H));
+    let files_rect = Rect::from_min_size(rail.min, vec2(TAB_W, space.openedfile_height as f32));
+    let history_rect = Rect::from_min_size(pos2(rail.left(), files_rect.bottom() + TAB_GAP), vec2(TAB_W, space.history_height as f32));
     let name = lang.tr("File area");
     if tab_button(ui, files_rect, ui.make_persistent_id("gridcraft_tab_files"), !history_active, name, files_tip, Icon::Folder, dark) {
         actions.push(Action::Tab { history: false });
@@ -1417,8 +1420,8 @@ fn tab_rail_at(app: &mut SheetApp, ui: &mut Ui, rail: Rect, history_active: bool
 }
 
 /// One vertical tab button of the right rail: a folder (file area) or clock (operation history)
-/// icon above the rotated label, highlighted while its tab is active. Both tabs use the same
-/// fixed size so they read as a pair.
+/// icon and the rotated label, centred as a group vertically and horizontally inside the button,
+/// highlighted while its tab is active. The button's height is configured per tab in setting.yaml.
 #[allow(clippy::too_many_arguments)]
 fn tab_button(ui: &mut Ui, rect: Rect, id: egui::Id, selected: bool, name: &str, tip: &str, icon: Icon, dark: bool) -> bool {
     let t = Tokens::get(ui.ctx());
@@ -1439,15 +1442,26 @@ fn tab_button(ui: &mut Ui, rect: Rect, id: egui::Id, selected: bool, name: &str,
         ui.painter().rect_stroke(rect.shrink(0.5), corner, Stroke::new(1.5, t.accent), StrokeKind::Inside);
     }
     let color = if selected { t.accent } else if hot { t.text } else { t.text_dim };
+    let galley = ui.painter().layout_no_wrap(name.to_string(), theme::ui_bold(11.0), color);
+    // Icon and rotated label are centred as one group vertically; the label's unrotated width
+    // becomes its vertical extent once rotated. `with_angle_and_anchor` keeps the chosen anchor
+    // of the unrotated text at `pos + anchor`, so `pos` is the anchor's desired visual point
+    // minus the anchor offset in the galley: this puts the rotated label exactly at the button's
+    // horizontal centre instead of overflowing to its right.
+    let icon_size = 14.0;
+    let gap = 4.0;
+    let text_len = galley.size().x;
+    let total = icon_size + gap + text_len;
+    let start_y = rect.top() + ((rect.height() - total) * 0.5).max(3.0);
     icons::paint(
         ui.painter(),
-        Rect::from_center_size(pos2(rect.center().x, rect.top() + 18.0), vec2(14.0, 14.0)),
+        Rect::from_center_size(pos2(rect.center().x, start_y + icon_size * 0.5), vec2(icon_size, icon_size)),
         icon,
         color,
     );
-    let galley = ui.painter().layout_no_wrap(name.to_string(), theme::ui_bold(11.0), color);
-    let center = pos2(rect.center().x, rect.top() + 30.0 + (rect.height() - 36.0) / 2.0);
-    let shape = egui::epaint::TextShape::new(center, galley, color)
+    let text_center = pos2(rect.center().x, start_y + icon_size + gap + text_len * 0.5);
+    let anchor = Align2::CENTER_CENTER.pos_in_rect(&galley.rect);
+    let shape = egui::epaint::TextShape::new(text_center - anchor.to_vec2(), galley, color)
         .with_angle_and_anchor(-std::f32::consts::FRAC_PI_2, Align2::CENTER_CENTER);
     ui.painter().add(shape);
     if hot {

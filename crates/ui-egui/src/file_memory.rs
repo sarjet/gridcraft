@@ -142,6 +142,12 @@ impl RowMargin {
 /// The largest margin side accepted from `filespace.margin`, in logical pixels. A bigger value is
 /// clamped here so a typo or hostile number cannot push the list off the window.
 const MAX_MARGIN: u32 = 200;
+/// Default height of one vertical tab button in the sidebar's right-hand rail, in logical pixels.
+pub const DEFAULT_TAB_HEIGHT: u32 = 120;
+/// The smallest and largest tab button heights accepted from `space.openedfile.height` /
+/// `space.history.height`.
+pub const MIN_TAB_HEIGHT: u32 = 64;
+pub const MAX_TAB_HEIGHT: u32 = 800;
 
 /// The file list's place, auto-hide and row spacing (`local.display.space`, with the earlier
 /// `local.display.filespace` still read as a lower-precedence spelling).
@@ -171,6 +177,10 @@ pub struct Filespace {
     /// (`space.history.hidetime`); falls back to `hide_after_ms` when not named. 0 keeps it
     /// open.
     pub history_hide_ms: u64,
+    /// Height of the file area tab button (`space.openedfile.height`), in logical pixels.
+    pub openedfile_height: u32,
+    /// Height of the operation history tab button (`space.history.height`), in logical pixels.
+    pub history_height: u32,
 }
 
 impl Default for Filespace {
@@ -184,6 +194,8 @@ impl Default for Filespace {
             favourite: RowMargin::default(),
             openedfile_hide_ms: 0,
             history_hide_ms: 0,
+            openedfile_height: DEFAULT_TAB_HEIGHT,
+            history_height: DEFAULT_TAB_HEIGHT,
         }
     }
 }
@@ -839,8 +851,18 @@ fn apply_space(node: &Node, filespace: &mut Filespace, space_parse: &mut SpacePa
             "dock" => apply_dock(node, filespace),
             "hidetime" => apply_hidetime(node, filespace),
             "margin" => apply_shared_margin(node, filespace),
-            "openedfile" => apply_tab_space(node, &mut filespace.openedfile, &mut space_parse.openedfile_hide),
-            "history" => apply_tab_space(node, &mut filespace.history, &mut space_parse.history_hide),
+            "openedfile" => apply_tab_space(
+                node,
+                &mut filespace.openedfile,
+                &mut space_parse.openedfile_hide,
+                &mut filespace.openedfile_height,
+            ),
+            "history" => apply_tab_space(
+                node,
+                &mut filespace.history,
+                &mut space_parse.history_hide,
+                &mut filespace.history_height,
+            ),
             "favourite" => {
                 let mut margin = filespace.favourite;
                 if apply_list_margin(node, &mut margin) {
@@ -881,10 +903,11 @@ fn parse_hide_ms(node: &Node) -> Option<u64> {
     })
 }
 
-/// One tab block (`space.openedfile` / `space.history`): a mapping with `margin` and/or
-/// `hidetime`, or the bare margin list shorthand. `hide` is only changed when a well-formed
-/// `hidetime` is present; `margin` only when a well-formed margin is present.
-fn apply_tab_space(node: &Node, margin: &mut RowMargin, hide: &mut Option<u64>) {
+/// One tab block (`space.openedfile` / `space.history`): a mapping with `margin`, `hidetime`
+/// and/or `height` (logical pixels; `tabheight` is accepted as an alias), or the bare margin list
+/// shorthand. Each field is only changed when a well-formed value is present; `height` is clamped
+/// to `MIN_TAB_HEIGHT..=MAX_TAB_HEIGHT`.
+fn apply_tab_space(node: &Node, margin: &mut RowMargin, hide: &mut Option<u64>, height: &mut u32) {
     let Some(entries) = map_entries(node) else {
         apply_list_margin(node, margin);
         return;
@@ -898,6 +921,16 @@ fn apply_tab_space(node: &Node, margin: &mut RowMargin, hide: &mut Option<u64>) 
         && let Some(ms) = parse_hide_ms(node)
     {
         *hide = Some(ms);
+    }
+    if let Some(node) = entries
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "height" || key == "tabheight")
+        .map(|(_, node)| node)
+        && let Some(value) = scalar_value(node)
+        && let Some(parsed) = parse_integer(&value)
+    {
+        *height = parsed.clamp(i128::from(MIN_TAB_HEIGHT), i128::from(MAX_TAB_HEIGHT)) as u32;
     }
 }
 
@@ -1154,9 +1187,11 @@ pub fn default_settings_yaml() -> String {
     yaml.push_str("    dock: left # 文件区（已打开的文件/收藏/历史文件）与操作历史区放左边或右边（left | right）\n");
     yaml.push_str("    openedfile:\n");
     yaml.push_str("      hidetime: 0 # 秒；文件区（已打开文件+收藏+历史文件）这么久无鼠标后全部隐藏，只留最右边两个按钮（0 不自动隐藏，移入文件区/点按钮恢复）\n");
+    yaml.push_str("      height: 120 # 文件区页签按钮高度（逻辑像素），可调大以完整显示竖向文字（64..800）\n");
     yaml.push_str("      margin: [0, 0, 0, 0] # 文件区每行四周间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值\n");
     yaml.push_str("    history:\n");
     yaml.push_str("      hidetime: 0 # 秒；操作历史区（tab2）自动隐藏延时（0 不自动隐藏，移入/点按钮恢复）\n");
+    yaml.push_str("      height: 120 # 操作历史区页签按钮高度（逻辑像素），可调大以完整显示竖向文字（64..800）\n");
     yaml.push_str("      margin: [0, 0, 0, 0] # 操作历史区每行四周间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值\n");
     yaml.push_str("  warning-mdi: true # 设为 false 时不显示打开文件时的警告框（警告仍显示在顶部提示条）\n");
     yaml.push_str("  reload-hint: [100, 400, 3] # 重新加载提示的闪烁：[显示毫秒, 隐藏毫秒, 次数]\n");
@@ -2731,6 +2766,8 @@ mod tests {
             favourite: margin,
             openedfile_hide_ms: hide_after_ms,
             history_hide_ms: hide_after_ms,
+            openedfile_height: DEFAULT_TAB_HEIGHT,
+            history_height: DEFAULT_TAB_HEIGHT,
         }
     }
 
@@ -3443,6 +3480,18 @@ other:
     }
 
     #[test]
+    fn default_settings_yaml_button_heights_are_editable() {
+        let yaml = default_settings_yaml();
+        let sized = parse_settings(
+            &yaml
+                .replace("      height: 120 # 文件区", "      height: 150 # 文件区")
+                .replace("      height: 120 # 操作历史区", "      height: 90 # 操作历史区"),
+        )
+        .filespace;
+        assert_eq!((sized.openedfile_height, sized.history_height), (150, 90), "per-tab button heights are read from setting.yaml");
+    }
+
+    #[test]
     fn default_settings_yaml_starts_with_display_and_roundtrips() {
         let yaml = default_settings_yaml();
         let sample = r#"display:
@@ -3450,9 +3499,11 @@ other:
     dock: left # 文件区（已打开的文件/收藏/历史文件）与操作历史区放左边或右边（left | right）
     openedfile:
       hidetime: 0 # 秒；文件区（已打开文件+收藏+历史文件）这么久无鼠标后全部隐藏，只留最右边两个按钮（0 不自动隐藏，移入文件区/点按钮恢复）
+      height: 120 # 文件区页签按钮高度（逻辑像素），可调大以完整显示竖向文字（64..800）
       margin: [0, 0, 0, 0] # 文件区每行四周间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值
     history:
       hidetime: 0 # 秒；操作历史区（tab2）自动隐藏延时（0 不自动隐藏，移入/点按钮恢复）
+      height: 120 # 操作历史区页签按钮高度（逻辑像素），可调大以完整显示竖向文字（64..800）
       margin: [0, 0, 0, 0] # 操作历史区每行四周间距（逻辑像素）：[上, 右, 下, 左]；也可写 1 个或 2 个值
   warning-mdi: true # 设为 false 时不显示打开文件时的警告框（警告仍显示在顶部提示条）
   reload-hint: [100, 400, 3] # 重新加载提示的闪烁：[显示毫秒, 隐藏毫秒, 次数]
@@ -3496,6 +3547,7 @@ other:
         .filespace;
         assert_eq!(tuned.openedfile, RowMargin { top: 1, right: 0, bottom: 1, left: 0 });
         assert_eq!(tuned.openedfile_hide_ms, 5000);
+        assert_eq!(tuned.openedfile_height, DEFAULT_TAB_HEIGHT);
         assert_eq!(tuned.favourite, tuned.openedfile, "favourites follow the file area margin");
         assert_eq!(tuned.history, RowMargin::default(), "the operation history margin is separate");
         assert_eq!(tuned.history_hide_ms, 0);
@@ -4175,6 +4227,27 @@ display:
         assert_eq!(shorthand.openedfile_hide_ms, 0);
 
 
+    }
+
+    #[test]
+    fn display_space_reads_and_clamps_per_tab_button_heights() {
+        let space = |yaml: &str| parse_settings(yaml).filespace;
+        assert_eq!(Filespace::default().openedfile_height, DEFAULT_TAB_HEIGHT);
+        assert_eq!(Filespace::default().history_height, DEFAULT_TAB_HEIGHT);
+        let parsed = space("display:\n  space:\n    openedfile:\n      height: 160\n    history:\n      height: 95\n");
+        assert_eq!((parsed.openedfile_height, parsed.history_height), (160, 95));
+        // `tabheight` is an alias; the last of height/tabheight wins; a bare margin list keeps defaults.
+        let alias = space("display:\n  space:\n    openedfile:\n      tabheight: 140\n    history:\n      height: 100\n      tabheight: 110\n");
+        assert_eq!((alias.openedfile_height, alias.history_height), (140, 110));
+        assert_eq!(space("display:\n  space:\n    openedfile: [1, 0, 1, 0]\n").openedfile_height, DEFAULT_TAB_HEIGHT);
+        // Clamped to 64..=800; malformed values leave the earlier/default height.
+        assert_eq!(space("display:\n  space:\n    openedfile:\n      height: 10\n    history:\n      height: 99999\n").openedfile_height, MIN_TAB_HEIGHT);
+        assert_eq!(space("display:\n  space:\n    history:\n      height: 99999\n").history_height, MAX_TAB_HEIGHT);
+        let bad = space("display:\n  space:\n    openedfile:\n      height: tall\n    history:\n      height: 1e999\n");
+        assert_eq!((bad.openedfile_height, bad.history_height), (DEFAULT_TAB_HEIGHT, DEFAULT_TAB_HEIGHT));
+        // local.display.space overrides the top-level height field by field.
+        let local = space("display:\n  space:\n    openedfile:\n      height: 150\n    history:\n      height: 100\nlocal:\n  display:\n    space:\n      history:\n        height: 180\n");
+        assert_eq!((local.openedfile_height, local.history_height), (150, 180));
     }
 
     #[test]

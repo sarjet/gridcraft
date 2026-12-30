@@ -276,6 +276,9 @@ pub struct SheetApp {
     pub backstage: Option<backstage::Backstage>,
     pub message: Option<(String, String)>,
     pub toast: Option<(String, f64)>,
+    /// When a Save found the workbook unchanged (same as its initial/saved state) and skipped
+    /// writing: the status bar's Ready slot shows "Same" briefly from this monotonic time.
+    pub(crate) save_unchanged_at: Option<f64>,
     /// The left file list: open workbooks, file history and the formats read at startup. Empty
     /// and hidden unless the desktop shell attached a memory folder, so tests and the web don't
     /// read or write next to the executable.

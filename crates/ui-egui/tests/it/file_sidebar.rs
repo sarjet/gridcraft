@@ -760,18 +760,71 @@ fn history_row_rect(h: &Harness, needle: &str) -> Rect {
     nodes[0].rect()
 }
 
+/// The visual rectangle of the rotated vertical label `text` painted for a tab button.
+fn rotated_tab_label(h: &Harness, text: &str) -> Rect {
+    h.output()
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Text(t) if t.angle.abs() > 0.1 && t.galley.text() == text => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no rotated tab label {text:?} was painted"))
+}
+
+/// The rotated label must be wholly inside its tab button (it used to sit too far right and lose
+/// half its text at the window edge).
+fn assert_tab_label_inside(h: &Harness, label: &str, button: Rect) {
+    let text = rotated_tab_label(h, label);
+    assert!(
+        button.expand(1.0).contains_rect(text),
+        "the rotated {label:?} label lies inside its tab button: {text:?} vs {button:?}"
+    );
+    assert!((text.center().x - button.center().x).abs() <= 2.0, "the label is centred horizontally in its button: {text:?} vs {button:?}");
+    assert!(text.width() > 4.0 && text.height() > 8.0, "the rotated label has visible size: {text:?}");
+}
+
 /// Checks the two vertical tab buttons sit one above the other at the sidebar's right edge, both
-/// the same size, and returns their rectangles (file area tab1 first, operation history tab2).
+/// the same size by default, their labels are inside them, and returns their rectangles (file area
+/// tab1 first, operation history tab2).
 fn tab_buttons(h: &Harness) -> (Rect, Rect) {
     let files = h.get_by_role_and_label(Role::Button, "File area").rect();
     let history = h.get_by_role_and_label(Role::Button, "Operation history").rect();
     assert!(files.height() > files.width(), "the file area tab is a vertical button: {files:?}");
     assert!(history.height() > history.width(), "the operation history tab is a vertical button: {history:?}");
-    assert!((files.height() - history.height()).abs() < 0.01, "both tab buttons have the same height: {files:?} vs {history:?}");
+    assert!((files.height() - history.height()).abs() < 0.01, "both tab buttons have the same default height: {files:?} vs {history:?}");
     assert!((files.width() - history.width()).abs() < 0.01, "both tab buttons have the same width");
     assert!(files.top() < history.top(), "tab1 (file area) sits above tab2 (operation history)");
     assert!((files.left() - history.left()).abs() < 0.01, "both tab buttons sit in one vertical rail at the far right");
+    assert_tab_label_inside(h, "File area", files);
+    assert_tab_label_inside(h, "Operation history", history);
     (files, history)
+}
+
+#[test]
+fn tab_button_heights_come_from_setting_and_their_labels_stay_inside() {
+    let dir = temp_dir("tab-heights");
+    let alpha = dir.join("alpha.xlsx");
+    write_book(&alpha);
+    std::fs::write(
+        dir.join("setting.yaml"),
+        "display:\n  space:\n    openedfile:\n      height: 150\n    history:\n      height: 136\n",
+    )
+    .unwrap();
+    let mut h = attached_harness(&dir);
+    h.state_mut().open_path(alpha.to_str().unwrap());
+    h.run_steps(4);
+    let files = h.get_by_role_and_label(Role::Button, "File area").rect();
+    let history = h.get_by_role_and_label(Role::Button, "Operation history").rect();
+    assert!((files.height() - 150.0).abs() <= 0.6, "file area tab height from space.openedfile.height: {files:?}");
+    assert!((history.height() - 136.0).abs() <= 0.6, "operation history tab height from space.history.height: {history:?}");
+    assert!(files.top() < history.top() && files.left() == history.left(), "the two configured tabs stay stacked in the rail");
+    assert_tab_label_inside(&h, "File area", files);
+    assert_tab_label_inside(&h, "Operation history", history);
+    let settings = h.state().file_list_json()["settings"]["filespace"].clone();
+    assert_eq!(settings["openedfileHeight"], 150);
+    assert_eq!(settings["historyHeight"], 136);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The whole file area tab1: Open files, file History, Favourite and their rows.

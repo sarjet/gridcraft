@@ -3,7 +3,18 @@ use super::{
     clean_error, dialogs, formula_locale, i18n, json, now_ms, printing,
 };
 
+/// How long the status bar's Ready slot says "Same" after a Save with nothing to write.
+const SAVE_UNCHANGED_HINT_MS: f64 = 2000.0;
+
 impl SheetApp {
+    /// Milliseconds left for the "Same" note in the status bar's Ready slot after a Save found the
+    /// workbook unchanged, or `None` when it is not showing (or has expired).
+    pub(crate) fn save_unchanged_hint_left(&self, now: f64) -> Option<f64> {
+        let at = self.save_unchanged_at?;
+        let left = SAVE_UNCHANGED_HINT_MS - (now - at);
+        (left > 0.0).then_some(left)
+    }
+
     /// Runs an engine command (or a UI command) and handles UI requests it makes.
     pub fn run(&mut self, id: &str, params: Json) -> Result<Json, String> {
         // All UI entry points share this boundary: remember a border preset only
@@ -26,6 +37,9 @@ impl SheetApp {
     }
 
     pub(super) fn run_command(&mut self, id: &str, params: Json) -> Result<Json, String> {
+        // A "Same" note from a no-op Save lasts only until the next command (a real Save clears
+        // it too, and a no-op Save sets it again without coming through here).
+        self.save_unchanged_at = None;
         let switches_window = id.starts_with("window.")
             || matches!(id, "view.newWindow" | "view.hideWindow" | "view.unhideWindow")
             || (id == "view.switchWindows" && ["window", "doc"].iter().any(|k| params.get(*k).is_some_and(|d| !d.is_null())));
@@ -183,6 +197,24 @@ impl SheetApp {
     }
 
     pub fn run_or_alert(&mut self, id: &str, params: Json) {
+        // A user Save of a workbook that is still exactly as it was opened (or last saved) does
+        // not rewrite the file: the status bar's Ready slot says "Same" for a moment instead.
+        // Programmatic `run("file.save", ...)` callers keep saving explicitly, and Save As with
+        // a picked path always writes.
+        if id == "file.save"
+            && params.get("path").and_then(Json::as_str).is_none_or(str::is_empty)
+            && let Err(e) = self.settle_drafts()
+        {
+            self.alert(e);
+            return;
+        }
+        if id == "file.save"
+            && params.get("path").and_then(Json::as_str).is_none_or(str::is_empty)
+            && self.session.active().is_some_and(|d| d.path.is_some() && !d.is_dirty())
+        {
+            self.save_unchanged_at = Some(crate::monotonic_ms());
+            return;
+        }
         // A menu/shortcut opens the settings first; the Print page's button submits explicitly.
         if id == "file.print" {
             if self.services.print_native.is_some() {
