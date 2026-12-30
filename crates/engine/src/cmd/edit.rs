@@ -79,6 +79,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "edit.goToSpecial", "Go To Special…", ["Home", "Editing", "Find & Select"], None, "{kind: blanks|constants|formulas|comments|lastCell|currentRegion|currentArray|visible|conditionalFormats|dataValidation|errors|numbers|text, valueTypes?: [numbers|text|logicals|errors]} (valueTypes applies to constants and formulas. Omit it or list all four for all results. An empty array matches nothing. Null counts as omitted.)", has_doc, go_to_special),
         cmd!(noundo "edit.undo", "Undo", ["Edit"], Some("Cmd+Z"), "{steps?: 1}", can_undo, undo),
         cmd!(noundo "edit.redo", "Redo", ["Edit"], Some("Cmd+Y"), "{steps?: 1}", can_redo, redo),
+        cmd!(
+            "history.restore",
+            "Restore Recorded State",
+            [],
+            None,
+            "{snapshot: base64 GridCraft JSON} → {sheets, dirty, warnings?}: restore the active workbook to a recorded operation-history snapshot as one undoable step; the path, saved baseline, sheet identities, active sheet and selection stay",
+            has_doc,
+            super::history::restore
+        ),
         cmd!(noundo "edit.copy", "Copy", ["Home", "Clipboard"], Some("Cmd+C"), "{range?, html?: bool} → {range, text, html?} (html: a styled HTML table, only when requested and small enough)", has_doc, copy),
         cmd!(query "edit.copyMarkdown", "Copy as Markdown Table", ["Home", "Clipboard"], None, "{range?} → {range, text} (one range, first visible row is the header)", has_doc, copy_markdown),
         cmd!(noundo "edit.cut", "Cut", ["Home", "Clipboard"], Some("Cmd+X"), "{range?, html?: bool} → {range, text, html?} (html: a styled HTML table, only when requested and small enough)", has_doc, cut),

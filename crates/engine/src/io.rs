@@ -1298,6 +1298,30 @@ pub fn base64_encode(data: &[u8]) -> String {
     gridcraft_model::b64::encode(data)
 }
 
+/// Canonical GridCraft JSON bytes of `wb` used for recorded operation-history snapshots: the
+/// active sheet is window view state, not document content, so it is normalized to the first
+/// sheet; the file path/region are already skipped by the JSON format. The same document content
+/// therefore hashes identically whether it was just edited, saved and reopened, or restored.
+pub fn snapshot_bytes(wb: &Workbook) -> Result<Vec<u8>> {
+    let canonical = wb.clone();
+    canonical.set_active_sheet(0);
+    save_bytes(&canonical, "snapshot.json")
+}
+
+/// MD5 (lowercase hex) of [`snapshot_bytes`]: the document MD5 recorded with operation-history
+/// steps in memory.yaml and checked before rolling back to an earlier recorded state.
+pub fn snapshot_md5(wb: &Workbook) -> Result<String> {
+    Ok(md5_hex(&snapshot_bytes(wb)?))
+}
+
+/// MD5 of `bytes` as lowercase hex.
+pub fn md5_hex(bytes: &[u8]) -> String {
+    use md5::{Digest, Md5};
+    let mut hash = Md5::new();
+    hash.update(bytes);
+    format!("{:x}", hash.finalize())
+}
+
 /// Base64, or a `data:` URL's base64 payload.
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let s = s.split_once(',').filter(|(h, _)| h.starts_with("data:")).map(|(_, b)| b).unwrap_or(s);

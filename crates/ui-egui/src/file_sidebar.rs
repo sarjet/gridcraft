@@ -47,6 +47,10 @@ const MAX_RECORDED_STEPS: usize = 100;
 const OPERATIONS_SAVE_DELAY_MS: f64 = 500.0;
 /// How often nonexistent files are pruned from the operation records (monotonic ms).
 const OPERATIONS_PRUNE_INTERVAL_MS: f64 = 1000.0;
+/// Folder beside `memory.yaml` holding the canonical document snapshots recorded for operation
+/// steps, one `<md5>.json` per recorded state, so an earlier record can be rolled back to when
+/// the current document's MD5 matches a recorded one.
+const SNAPSHOT_DIR: &str = "history-snapshots";
 
 /// One open workbook, in the order it is listed: grouped by directory. A workbook that has no
 /// file yet is listed by its title and has no `path` or directory.
@@ -149,8 +153,10 @@ pub struct FileList {
     /// it, and opens when the pointer leaves and comes back. Automatic collapse leaves it false.
     collapse_hold: bool,
     /// The operation-history records remembered in memory.yaml (`operations`), most recently
-    /// active file first. Only the active file's records are shown, and earlier-session records
-    /// (everything up to `OperationSeen::archived_len`) are view-only.
+    /// active file first. Only the active file's records are shown. Earlier-session records
+    /// (everything up to `OperationSeen::archived_len`) can be rolled back to when they carry a
+    /// recorded document MD5 and the current document still matches a recorded state; old records
+    /// without an MD5 remain view-only.
     operations: Vec<file_memory::FileOperations>,
     /// Per-document recording state for the operation history.
     operation_seen: HashMap<u64, OperationSeen>,
@@ -168,9 +174,10 @@ struct OperationSeen {
     path: String,
     /// `revision` of the document when it was last looked at.
     revision: u64,
-    /// The live steps last seen, as compact record JSON strings (chronological, without the
-    /// initial-state row). A step that is new compared to this list is appended to the file's
-    /// record; undo/redo leave the list identical.
+    /// The live steps last seen, as compact comparison keys `{"label": "...", "ops": [...]}`
+    /// (chronological, without the initial-state row and without the `md5`/`initial_md5` fields
+    /// that written records carry). A step that is new compared to this list is appended to the
+    /// file's record; undo/redo leave the list identical.
     steps: Vec<String>,
     /// How many records at the front of the file's record were there when this document was first
     /// seen (earlier sessions). New steps are appended after them and are also shown as live,
@@ -505,6 +512,13 @@ impl SheetApp {
         self.operation_record_index(path).map_or(0, |i| self.file_list.operations[i].steps.len())
     }
 
+    /// Whether `path`'s record holds at least one step with a recorded document MD5 (records
+    /// written by an older version have none until a new step is appended).
+    fn operation_record_has_md5(&self, path: &str) -> bool {
+        self.operation_record_index(path)
+            .is_some_and(|i| self.file_list.operations[i].steps.iter().any(|s| step_md5(s).is_some()))
+    }
+
     /// Moves `path`'s record to the front (most recently used); true when the order changed.
     fn touch_operation_record(&mut self, path: &str) -> bool {
         let Some(i) = self.operation_record_index(path) else { return false };
@@ -516,8 +530,9 @@ impl SheetApp {
         true
     }
 
-    /// The active workbook's live steps as the compact JSON strings `memory.yaml` stores:
-    /// `{"label": "...", "ops": [...]}`, oldest first, without the initial-state row.
+    /// The active workbook's live steps as the compact comparison keys `memory.yaml` records
+    /// carry, `{"label": "...", "ops": [...]}` (without the recorded `md5` fields), oldest first,
+    /// without the initial-state row.
     fn live_step_records(&mut self) -> Vec<String> {
         let steps = self
             .session
@@ -538,10 +553,11 @@ impl SheetApp {
             .collect()
     }
 
-    /// Appends `new` to `path`'s record (creating it at the front, or moving it there), keeping at
-    /// most [`MAX_RECORDED_STEPS`] steps and `maxfile` files. `archived_len` is how many leading
-    /// steps came from earlier sessions; it shrinks when old steps are dropped so the panel never
-    /// shows a live step as an archived one.
+    /// Appends `new` (record JSON strings, possibly carrying `md5`/`initial_md5`) to `path`'s
+    /// record (creating it at the front, or moving it there), keeping at most
+    /// [`MAX_RECORDED_STEPS`] steps and `maxfile` files. `archived_len` is how many leading steps
+    /// came from earlier sessions; it shrinks when old steps are dropped so the panel never shows
+    /// a live step as an archived one.
     fn append_operation_records(&mut self, path: &str, new: &[String], archived_len: &mut usize) {
         let index = match self.operation_record_index(path) {
             Some(i) => {
@@ -596,7 +612,8 @@ impl SheetApp {
     /// Records the active workbook's new operation-history steps in `memory.yaml` when
     /// `local.memory.valid` is true: prunes records whose files no longer exist, keeps at most
     /// `maxfile` files and appends every new step of the active file (at most
-    /// [`MAX_RECORDED_STEPS`] kept per file, newest kept). Only the active file is observed; its
+    /// [`MAX_RECORDED_STEPS`] kept per file, newest kept), each with the MD5 of the state it
+    /// produced and a snapshot under `history-snapshots/`. Only the active file is observed; its
     /// record moves to the front when it is used. Called from `logic` every frame.
     pub(crate) fn poll_operation_memory(&mut self, ctx: &egui::Context) {
         if !self.file_list.attached() {
@@ -604,14 +621,27 @@ impl SheetApp {
             self.file_list.operations_changed_at = None;
             return;
         }
-        let cfg = self.file_list.formats.memory;
-        if !cfg.valid {
+        if !self.file_list.formats.memory.valid {
             // Recording is off: keep the records as loaded, write nothing new and show no archive.
             self.file_list.operation_seen.clear();
             self.flush_operation_memory(ctx);
             return;
         }
         let now = crate::monotonic_ms();
+        if self.sync_operation_memory(now) {
+            self.file_list.operations_changed_at = Some(now);
+        }
+        self.flush_operation_memory(ctx);
+    }
+
+    /// Observes the active workbook's operation history and prunes old records and snapshots;
+    /// returns whether `memory.yaml` content changed. `now` is the monotonic timestamp. Does
+    /// nothing when detached or when recording is off.
+    pub(crate) fn sync_operation_memory(&mut self, now: f64) -> bool {
+        if !self.file_list.attached() || !self.file_list.formats.memory.valid {
+            return false;
+        }
+        let cfg = self.file_list.formats.memory;
         let prune_due = match self.file_list.operations_checked_at {
             None => true,
             Some(at) => now - at >= OPERATIONS_PRUNE_INTERVAL_MS,
@@ -644,20 +674,21 @@ impl SheetApp {
                 seen.archived_len = seen.archived_len.min(lengths.get(&key).copied().unwrap_or(0));
             }
         }
-        let Some((uid, path, revision)) = active else {
-            if changed {
-                self.file_list.operations_changed_at = Some(now);
-            }
-            self.flush_operation_memory(ctx);
-            return;
-        };
+        let changed = self.observe_active_operations(active, changed);
+        if changed || prune_due {
+            self.cleanup_operation_snapshots();
+        }
+        changed
+    }
+
+    /// The per-document part of [`Self::sync_operation_memory`]: when the active document's
+    /// revision changed, compares its live steps with the last seen list and appends the new
+    /// ones, each with the MD5 and snapshot of the state it produced.
+    fn observe_active_operations(&mut self, active: Option<(u64, Option<String>, u64)>, mut changed: bool) -> bool {
+        let Some((uid, path, revision)) = active else { return changed };
         let Some(path) = path else {
             self.file_list.operation_seen.remove(&uid);
-            if changed {
-                self.file_list.operations_changed_at = Some(now);
-            }
-            self.flush_operation_memory(ctx);
-            return;
+            return changed;
         };
         let seen = self.file_list.operation_seen.get(&uid).cloned();
         let same_path = seen.as_ref().is_some_and(|s| s.path == path);
@@ -665,52 +696,123 @@ impl SheetApp {
             Some(s) if s.path == path => s.revision != revision,
             _ => true,
         };
-        if query {
-            let live = self.live_step_records();
-            let (new_records, next_steps, archived_len) = match &seen {
-                Some(prev) if same_path => {
-                    let cp = prev.steps.iter().zip(live.iter()).take_while(|(a, b)| a == b).count();
-                    // Undoing only shortens the live list to a prefix of what was already seen.
-                    let pure_undo = live.len() < prev.steps.len() && prev.steps.starts_with(&live);
-                    let from = if cp == live.len() {
-                        live.len()
-                    } else if cp > 0 {
-                        cp
-                    } else {
-                        // The undo stack dropped its oldest entries: the tail of the last seen
-                        // list reappears at the head of the live list, so only what follows is new.
-                        (1..=prev.steps.len().min(live.len()))
-                            .rev()
-                            .find(|&k| prev.steps[prev.steps.len() - k..] == live[..k])
-                            .unwrap_or(0)
-                    };
-                    let new_records = live[from..].to_vec();
-                    let next_steps = if pure_undo { prev.steps.clone() } else { live.clone() };
-                    (new_records, next_steps, prev.archived_len)
-                }
-                _ => {
-                    // First look at this document (or after Save As): whatever the new path's
-                    // record already holds is from earlier sessions; every live step is new.
-                    (live.clone(), live.clone(), self.operation_record_len(&path))
-                }
-            };
-            let mut archived_len = archived_len;
-            if !new_records.is_empty() {
-                self.append_operation_records(&path, &new_records, &mut archived_len);
-                changed = true;
+        if !query {
+            return changed;
+        }
+        let live = self.live_step_records();
+        let record_len = self.operation_record_len(&path);
+        let (new_records, next_steps, archived_len, first_step) = match &seen {
+            Some(prev) if same_path => {
+                let cp = prev.steps.iter().zip(live.iter()).take_while(|(a, b)| a == b).count();
+                // Undoing only shortens the live list to a prefix of what was already seen.
+                let pure_undo = live.len() < prev.steps.len() && prev.steps.starts_with(&live);
+                let from = if cp == live.len() {
+                    live.len()
+                } else if cp > 0 {
+                    cp
+                } else {
+                    // The undo stack dropped its oldest entries: the tail of the last seen list
+                    // reappears at the head of the live list, so only what follows is new.
+                    (1..=prev.steps.len().min(live.len()))
+                        .rev()
+                        .find(|&k| prev.steps[prev.steps.len() - k..] == live[..k])
+                        .unwrap_or(0)
+                };
+                let new_records = live[from..].to_vec();
+                let next_steps = if pure_undo { prev.steps.clone() } else { live.clone() };
+                (new_records, next_steps, prev.archived_len, from + 1)
             }
-            self.file_list.operation_seen.insert(uid, OperationSeen { path, revision, steps: next_steps, archived_len });
+            _ => {
+                // First look at this document (or after Save As): whatever the new path's record
+                // already holds is from earlier sessions; every live step is new.
+                (live.clone(), live.clone(), record_len, 1)
+            }
+        };
+        let mut archived_len = archived_len;
+        if !new_records.is_empty() {
+            // The record has no state MD5 yet when it is new, or when it holds only old records
+            // (written before MD5s were kept). The first step recorded for it then also remembers
+            // the MD5 of the state before the live timeline started (the reopened document's
+            // state), so a document still at its starting state is recognised as matching.
+            let fresh_record = record_len == 0 || !self.operation_record_has_md5(&path);
+            let recorded = self.name_operation_records(&new_records, first_step, fresh_record);
+            self.append_operation_records(&path, &recorded, &mut archived_len);
+            changed = true;
         }
-        if changed {
-            self.file_list.operations_changed_at = Some(crate::monotonic_ms());
+        self.file_list.operation_seen.insert(uid, OperationSeen { path, revision, steps: next_steps, archived_len });
+        changed
+    }
+
+    /// Adds the recorded state's MD5 and saves its canonical snapshot for each new step of the
+    /// active workbook: `new` are the comparison keys of chronological steps `first_step..`. The
+    /// first step of a fresh record also gets `initial_md5` (the state before step 1). A step
+    /// whose snapshot cannot be written is left without `md5`, so it stays view-only.
+    fn name_operation_records(&self, new: &[String], first_step: usize, fresh_record: bool) -> Vec<String> {
+        let Some(d) = self.session.active() else { return new.to_vec() };
+        let initial_md5 = fresh_record
+            .then(|| {
+                let wb = d.undo.first().map(|e| &e.wb).unwrap_or(&d.wb);
+                gridcraft_engine::io::snapshot_md5(wb).ok()
+            })
+            .flatten();
+        new.iter()
+            .enumerate()
+            .map(|(i, base)| {
+                let step = first_step + i;
+                let md5 = gridcraft_engine::io::snapshot_bytes(history_step_wb(d, step)).ok().and_then(|bytes| {
+                    let md5 = gridcraft_engine::io::md5_hex(&bytes);
+                    self.write_operation_snapshot(&md5, &bytes).then_some(md5)
+                });
+                let initial = if i == 0 { initial_md5.as_deref() } else { None };
+                augment_operation_record(base, md5.as_deref(), initial)
+            })
+            .collect()
+    }
+
+    /// Stores `bytes` as `<memory folder>/history-snapshots/<md5>.json`; an existing file is
+    /// reused. Returns whether the snapshot is on disk.
+    fn write_operation_snapshot(&self, md5: &str, bytes: &[u8]) -> bool {
+        let Some(dir) = &self.file_list.dir else { return false };
+        let folder = dir.join(SNAPSHOT_DIR);
+        let path = folder.join(format!("{md5}.json"));
+        if path.is_file() {
+            return true;
         }
-        self.flush_operation_memory(ctx);
+        std::fs::create_dir_all(&folder).is_ok() && std::fs::write(&path, bytes).is_ok()
+    }
+
+    /// Removes snapshots under `history-snapshots/` that no recorded step refers to any more
+    /// (dropped by the step or file caps, pruning, or a file record going away) and any stray
+    /// `.json` left by an interrupted write. Only files of that folder are touched.
+    fn cleanup_operation_snapshots(&self) {
+        let Some(dir) = &self.file_list.dir else { return };
+        let folder = dir.join(SNAPSHOT_DIR);
+        let Ok(entries) = std::fs::read_dir(&folder) else { return };
+        let mut keep: HashSet<String> = HashSet::new();
+        for record in &self.file_list.operations {
+            for step in &record.steps {
+                if let Some(md5) = step_md5(step) {
+                    keep.insert(md5);
+                }
+            }
+        }
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if let Some(stem) = name.strip_suffix(".json")
+                && !keep.contains(stem)
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// The active workbook's operation records from earlier sessions (everything recorded before
-    /// this open), newest first, as parsed `{label, ops}` objects. Empty unless
-    /// `local.memory.valid` is true; only the active file's records are returned. The panel shows
-    /// them below the live steps as view-only rows.
+    /// this open), newest first, as parsed `{label, ops, md5?, initial_md5?}` objects. Empty
+    /// unless `local.memory.valid` is true; only the active file's records are returned. The
+    /// panel shows them below the live steps; a row with a recorded `md5` and snapshot can be
+    /// clicked to roll back to that state, while records from older versions (no `md5`) stay
+    /// view-only.
     pub fn operation_archive_for_active(&self) -> Vec<Json> {
         if !self.file_list.formats.memory.valid {
             return Vec::new();
@@ -728,6 +830,77 @@ impl SheetApp {
             .rev()
             .filter_map(|s| serde_json::from_str::<Json>(s).ok())
             .collect()
+    }
+
+    /// `ui.history.restore`: rolls the active workbook back to an earlier-session recorded state
+    /// named by its document `md5` (a step's `md5` in the active file's operation record). The
+    /// rollback is refused unless the current document's MD5 matches a state recorded for this
+    /// file: any recorded step's `md5` or the record's `initial_md5` (a draft is settled and its
+    /// new step recorded first, so what the person is looking at is checked). A file changed
+    /// outside the recorded history therefore cannot be rolled back. The snapshot is read from
+    /// `<memory folder>/history-snapshots/<md5>.json`, verified against `md5`, and applied
+    /// through the undoable `history.restore` command. Returns the `ui.history` answer plus
+    /// `restored` (the MD5) and `dirty`.
+    pub fn history_restore(&mut self, md5: &str) -> Result<Json, String> {
+        if !is_md5_hex(md5) {
+            return Err(format!("invalid recorded document md5: {md5}"));
+        }
+        if !self.file_list.attached() || !self.file_list.formats.memory.valid {
+            return Err("operation history recording is off".to_string());
+        }
+        // A half-typed cell becomes a step of its own; record it before checking the current
+        // document's MD5, so this rollback sees the state the person is actually looking at.
+        self.settle_drafts()?;
+        let now = crate::monotonic_ms();
+        if self.sync_operation_memory(now) {
+            self.file_list.operations_changed_at = Some(now);
+        }
+        let (current, allowed) = {
+            let d = self.session.active().ok_or_else(|| "no workbook open".to_string())?;
+            let path = d.path.clone().ok_or_else(|| "no file to restore: the active workbook has no save path".to_string())?;
+            let index = self.operation_record_index(&path).ok_or_else(|| format!("no operation record for {path}"))?;
+            let record = &self.file_list.operations[index];
+            if !record.steps.iter().any(|s| step_md5(s).as_deref() == Some(md5)) {
+                return Err(format!("no recorded step has document md5 {md5}"));
+            }
+            let mut allowed: HashSet<String> = record.steps.iter().filter_map(|s| step_md5(s)).collect();
+            for step in &record.steps {
+                if let Ok(data) = serde_json::from_str::<Json>(step)
+                    && let Some(initial) = data.get("initial_md5").and_then(Json::as_str)
+                    && is_md5_hex(initial)
+                {
+                    allowed.insert(initial.to_string());
+                }
+            }
+            let current =
+                gridcraft_engine::io::snapshot_md5(&d.wb).map_err(|e| format!("could not hash the current document: {e}"))?;
+            (current, allowed)
+        };
+        if !allowed.contains(&current) {
+            return Err(format!(
+                "cannot roll back: the document md5 {current} does not match any recorded state; the file was changed outside the recorded history"
+            ));
+        }
+        let path = self
+            .file_list
+            .dir
+            .as_ref()
+            .ok_or_else(|| "operation history recording is off".to_string())?
+            .join(SNAPSHOT_DIR)
+            .join(format!("{md5}.json"));
+        let bytes = std::fs::read(&path).map_err(|e| format!("the recorded snapshot for md5 {md5} is missing: {e}"))?;
+        let actual = gridcraft_engine::io::md5_hex(&bytes);
+        if actual != md5 {
+            return Err(format!("the recorded snapshot is damaged: its md5 is {actual}, expected {md5}"));
+        }
+        let result = self.run("history.restore", json!({"snapshot": gridcraft_engine::io::base64_encode(&bytes)}))?;
+        self.history_panel.reveal_current = true;
+        let mut out = self.history_json();
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("restored".into(), Json::String(md5.to_string()));
+            obj.insert("dirty".into(), result.get("dirty").cloned().unwrap_or(Json::Bool(false)));
+        }
+        Ok(out)
     }
 
     /// The open workbooks, one row per workbook, grouped by directory so files in the same folder
@@ -1016,6 +1189,34 @@ impl SheetApp {
         self.file_list.pointer_inside_at = Some(crate::monotonic_ms());
     }
 
+    /// `ui.fileList.locate`: show `path`'s folder in the system file manager and select the file
+    /// (File Explorer `/select,` on Windows, Finder `open -R` on macOS, the parent folder with
+    /// `xdg-open` elsewhere). Without `path` (or an empty one), locates the active workbook's
+    /// file. Returns `{path, dir}`; the workbook, selection and saved state are untouched.
+    pub fn file_list_locate(&mut self, path: Option<&str>) -> Result<Json, String> {
+        let path = match path.filter(|p| !p.is_empty()) {
+            Some(p) => p.to_string(),
+            None => self
+                .session
+                .active()
+                .and_then(|d| d.path.clone())
+                .ok_or_else(|| "no file to locate: the active workbook has no save path".to_string())?,
+        };
+        let file = Path::new(&path);
+        if !file.is_file() {
+            return Err(format!("file does not exist: {path}"));
+        }
+        let target = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+        let target = target.to_string_lossy().into_owned();
+        let dir = file.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Some(reveal) = &self.services.reveal_file {
+            reveal(&target)?;
+        } else {
+            reveal_in_file_manager(&target)?;
+        }
+        Ok(json!({"path": target, "dir": dir}))
+    }
+
     /// `ui.fileList`: open rows, history rows, the formats in effect and connection state.
     pub fn file_list_json(&self) -> Json {
         let hint = self.file_list_preview();
@@ -1099,6 +1300,95 @@ fn row_margin_json(margin: file_memory::RowMargin) -> Json {
     json!([margin.top, margin.right, margin.bottom, margin.left])
 }
 
+/// Whether `s` is a lowercase 32-character hex MD5.
+pub(crate) fn is_md5_hex(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The `md5` recorded inside a step JSON string, when it is a well-formed lowercase hex MD5.
+fn step_md5(step: &str) -> Option<String> {
+    let data = serde_json::from_str::<Json>(step).ok()?;
+    let md5 = data.get("md5").and_then(Json::as_str)?;
+    is_md5_hex(md5).then(|| md5.to_string())
+}
+
+/// The workbook state after chronological history step `step` (1-based). Undo entries keep the
+/// state before their step, the current workbook is the state after `undo.len()` steps, and redo
+/// entries hold the undone states newest first.
+fn history_step_wb(d: &gridcraft_engine::DocState, step: usize) -> &gridcraft_engine::model::Workbook {
+    let total = d.undo.len() + d.redo.len();
+    if step < d.undo.len() {
+        &d.undo[step].wb
+    } else if step == d.undo.len() {
+        &d.wb
+    } else {
+        &d.redo[total - step].wb
+    }
+}
+
+/// Adds `md5` and, for the first step of a fresh record, `initial_md5` to a compact
+/// `{"label": "...", "ops": [...]}` step key. A key that is not a JSON object is returned as is.
+fn augment_operation_record(base: &str, md5: Option<&str>, initial_md5: Option<&str>) -> String {
+    if md5.is_none() && initial_md5.is_none() {
+        return base.to_string();
+    }
+    let Ok(mut data) = serde_json::from_str::<Json>(base) else { return base.to_string() };
+    let Some(obj) = data.as_object_mut() else { return base.to_string() };
+    if let Some(md5) = md5 {
+        obj.insert("md5".into(), Json::String(md5.to_string()));
+    }
+    if let Some(initial) = initial_md5 {
+        obj.insert("initial_md5".into(), Json::String(initial.to_string()));
+    }
+    data.to_string()
+}
+
+/// Opens the system file manager at `path`'s folder, selecting the file where the platform
+/// supports it. Windows uses File Explorer's `/select,"path"` switch, macOS `open -R`, and other
+/// Unix systems open the parent folder with `xdg-open`; the browser has no file manager.
+fn reveal_in_file_manager(path: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        // The /select, switch expects the quoted path, so pass the raw command line; explorer.exe
+        // is a GUI program (no console appears) and can report a non-zero exit status on success,
+        // so only a spawn failure counts as an error.
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{path}\""))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("could not open File Explorer: {e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("could not open Finder: {e}"))
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
+    {
+        let dir = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("could not open the file manager: {e}"))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        Err("locating a file in the system file manager is not available in the browser".to_string())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", unix, target_arch = "wasm32")))]
+    {
+        let _ = path;
+        Err("locating a file in the system file manager is not supported on this platform".to_string())
+    }
+}
+
 /// Whether a file named in the operation records still exists. A path that cannot be checked
 /// for a reason other than being absent (a disconnected network share, a permission problem) is
 /// kept rather than silently losing its recorded history.
@@ -1157,6 +1447,8 @@ enum Action {
     Forget { path: String },
     /// The star button of an item: star a file (append it to the favourites) or unstar it.
     ToggleFavourite { path: String },
+    /// The Locate button: show the file's folder in the system file manager, selecting the file.
+    Locate { path: String },
     /// A tab button in the right-hand rail: select the file area (tab1) or the operation
     /// history area (tab2); clicking the already active tab hides or shows the sidebar.
     Tab { history: bool },
@@ -1170,6 +1462,7 @@ struct RowClicks {
     new_window: bool,
     close: bool,
     favourite: bool,
+    locate: bool,
     hovered: bool,
     /// The whole item's rectangle, for the status bar's hover preview.
     rect: Rect,
@@ -1370,6 +1663,11 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                     app.alert(e);
                 }
             }
+            Action::Locate { path } => {
+                if let Err(e) = app.file_list_locate(Some(&path)) {
+                    app.alert(e);
+                }
+            }
         }
     }
     app.sync_file_memory();
@@ -1525,6 +1823,7 @@ fn file_area_content(
                     lang.tr_fill("Add {file} to favourites", &[("file", &e.name)])
                 }
             });
+            let locate_tip = (!path.is_empty()).then(|| lang.tr_fill("Show {file} in File Explorer", &[("file", &e.name)]));
             let preview = preview_of_entry(&e.name, e.dir.as_deref(), e.path.as_deref());
             let clicks = file_row(
                 ui,
@@ -1538,6 +1837,7 @@ fn file_area_content(
                 &new_tip,
                 Some(&close_tip),
                 fav_tip.as_deref(),
+                locate_tip.as_deref(),
                 favourited,
                 ui.available_width(),
                 open_margin,
@@ -1548,7 +1848,11 @@ fn file_area_content(
             if clicks.hovered {
                 *hovered = Some(preview);
             }
-            if clicks.close {
+            if clicks.locate {
+                if let Some(path) = &e.path {
+                    actions.push(Action::Locate { path: path.clone() });
+                }
+            } else if clicks.close {
                 actions.push(Action::CloseOpen { doc: e.doc });
             } else if clicks.new_window {
                 if let Some(path) = &e.path {
@@ -1578,6 +1882,7 @@ fn file_area_content(
             } else {
                 lang.tr_fill("Add {file} to favourites", &[("file", &e.name)])
             };
+            let locate_tip = lang.tr_fill("Show {file} in File Explorer", &[("file", &e.name)]);
             let preview = preview_of_entry(&e.name, e.dir.as_deref(), Some(&e.path));
             let clicks = file_row(
                 ui,
@@ -1591,6 +1896,7 @@ fn file_area_content(
                 &new_tip,
                 Some(&close_tip),
                 Some(&fav_tip),
+                Some(&locate_tip),
                 favourited,
                 ui.available_width(),
                 open_margin,
@@ -1601,7 +1907,9 @@ fn file_area_content(
             if clicks.hovered {
                 *hovered = Some(preview);
             }
-            if clicks.close {
+            if clicks.locate {
+                actions.push(Action::Locate { path: e.path.clone() });
+            } else if clicks.close {
                 actions.push(Action::Forget { path: e.path.clone() });
             } else if clicks.new_window {
                 actions.push(Action::OpenInNewWindow { path: e.path.clone() });
@@ -1625,6 +1933,7 @@ fn file_area_content(
             // Files pinned by setting.yaml's favourite.list carry no unstar button: they are
             // removed by editing that list, not by memory.yaml.
             let fav_tip = (!e.from_config).then(|| lang.tr_fill("Remove {file} from favourites", &[("file", &e.name)]));
+            let locate_tip = lang.tr_fill("Show {file} in File Explorer", &[("file", &e.name)]);
             let preview = preview_of_entry(&e.name, e.dir.as_deref(), Some(&e.path));
             let clicks = file_row(
                 ui,
@@ -1638,6 +1947,7 @@ fn file_area_content(
                 &new_tip,
                 None,
                 fav_tip.as_deref(),
+                Some(&locate_tip),
                 true,
                 ui.available_width(),
                 fav_margin,
@@ -1648,7 +1958,9 @@ fn file_area_content(
             if clicks.hovered {
                 *hovered = Some(preview);
             }
-            if clicks.new_window {
+            if clicks.locate {
+                actions.push(Action::Locate { path: e.path.clone() });
+            } else if clicks.new_window {
                 actions.push(Action::OpenInNewWindow { path: e.path.clone() });
             } else if clicks.favourite {
                 actions.push(Action::ToggleFavourite { path: e.path.clone() });
@@ -1696,10 +2008,45 @@ fn section_divider(ui: &mut Ui, color: Color32) {
     ui.add_space(4.0);
 }
 
+/// The small icon painted by one of a file row's buttons.
+#[derive(Clone, Copy)]
+enum RowGlyph {
+    Close,
+    Star { favourited: bool },
+    NewWindow,
+    Locate,
+}
+
+/// Hit rectangles of one file row, left to right: the file name/path area, then the optional
+/// Close/Remove button, favourite star, New window button and Locate button at the right edge.
+struct RowButtons {
+    label: Rect,
+    close: Option<Rect>,
+    fav: Option<Rect>,
+    new: Rect,
+    locate: Option<Rect>,
+}
+
+fn row_button_rects(rect: Rect, close: bool, fav: bool, locate: bool) -> RowButtons {
+    let locate_rect = locate.then(|| Rect::from_min_size(pos2(rect.right() - BTN - 2.0, rect.center().y - BTN / 2.0), vec2(BTN, BTN)));
+    let new_rect = match locate_rect {
+        Some(l) => Rect::from_min_size(pos2(l.left() - BTN - BTN_GAP, l.top()), vec2(BTN, BTN)),
+        None => Rect::from_min_size(pos2(rect.right() - BTN - 2.0, rect.center().y - BTN / 2.0), vec2(BTN, BTN)),
+    };
+    let fav_rect = fav.then(|| Rect::from_min_size(pos2(new_rect.left() - BTN - BTN_GAP, new_rect.top()), vec2(BTN, BTN)));
+    let close_rect = close.then(|| {
+        let after = fav_rect.map(|r| r.left()).unwrap_or(new_rect.left());
+        Rect::from_min_size(pos2(after - BTN - BTN_GAP, new_rect.top()), vec2(BTN, BTN))
+    });
+    let buttons_left = close_rect.map(|r| r.left()).or_else(|| fav_rect.map(|r| r.left())).unwrap_or(new_rect.left());
+    let label = Rect::from_min_max(rect.min, pos2(buttons_left - 4.0, rect.bottom()));
+    RowButtons { label, close: close_rect, fav: fav_rect, new: new_rect, locate: locate_rect }
+}
+
 /// One item, two lines of the same control: the file name on top and the directory in gray below
-/// it. The right end carries small icon buttons: the star (favourite), the window-with-plus
-/// ("new window") and the optional close/remove cross at the far edge. Returns what the pointer
-/// did.
+/// it. After the name come small icon buttons: Close/Remove (when the kind has one), the star
+/// (favourite), the window-with-plus (new window) and Locate at the right edge. Returns what the
+/// pointer did.
 #[allow(clippy::too_many_arguments)]
 fn file_row(
     ui: &mut Ui,
@@ -1713,6 +2060,7 @@ fn file_row(
     new_tip: &str,
     close_tip: Option<&str>,
     fav_tip: Option<&str>,
+    locate_tip: Option<&str>,
     favourited: bool,
     width: f32,
     margin: file_memory::RowMargin,
@@ -1727,31 +2075,27 @@ fn file_row(
         pos2(outer.left() + margin.left as f32, outer.top() + margin.top as f32),
         pos2(outer.right() - margin.right as f32, outer.bottom() - margin.bottom as f32),
     );
-    // Row layout, left to right: the close/remove button (when the kind has one), the file name /
-    // path area (clicking it opens the file), the favourite star (when the kind has one) and the
-    // new-window button at the right edge. Favourite rows therefore read path · unfavourite ·
-    // new window, without a close button.
-    let close_rect = close_tip.map(|_| Rect::from_min_size(pos2(rect.left() + 4.0, rect.center().y - BTN / 2.0), vec2(BTN, BTN)));
-    let new_rect = Rect::from_min_size(pos2(rect.right() - BTN - 2.0, rect.center().y - BTN / 2.0), vec2(BTN, BTN));
-    let fav_rect = fav_tip.map(|_| Rect::from_min_size(pos2(new_rect.left() - BTN - BTN_GAP, new_rect.top()), vec2(BTN, BTN)));
-    let buttons_left = fav_rect.map(|r| r.left()).unwrap_or(new_rect.left());
-    let label_start = close_rect.map(|r| r.right() + 4.0).unwrap_or(rect.left());
-    let label_rect = Rect::from_min_max(pos2(label_start, rect.top()), pos2(buttons_left - 4.0, rect.bottom()));
+    let RowButtons { label: label_rect, close: close_rect, fav: fav_rect, new: new_rect, locate: locate_rect } =
+        row_button_rects(rect, close_tip.is_some(), fav_tip.is_some(), locate_tip.is_some());
 
-    let close_resp = close_tip
-        .zip(close_rect)
-        .map(|(tip, r)| ui.interact(r, ui.make_persistent_id(("gridcraft_file_list_close", kind, key)), Sense::click()).on_hover_text(tip));
     let label_resp = ui.interact(label_rect, ui.make_persistent_id(("gridcraft_file_list_row", kind, key)), Sense::click());
     // An untitled workbook has no path: no tooltip rather than an empty one.
     let label_resp = if path.is_empty() { label_resp } else { label_resp.on_hover_text(path) };
+    let close_resp = close_tip
+        .zip(close_rect)
+        .map(|(tip, r)| ui.interact(r, ui.make_persistent_id(("gridcraft_file_list_close", kind, key)), Sense::click()).on_hover_text(tip));
     let fav_resp = fav_tip
         .zip(fav_rect)
         .map(|(tip, r)| ui.interact(r, ui.make_persistent_id(("gridcraft_file_list_fav", kind, key)), Sense::click()).on_hover_text(tip));
     let new_resp = ui.interact(new_rect, ui.make_persistent_id(("gridcraft_file_list_new", kind, key)), Sense::click()).on_hover_text(new_tip);
+    let locate_resp = locate_tip
+        .zip(locate_rect)
+        .map(|(tip, r)| ui.interact(r, ui.make_persistent_id(("gridcraft_file_list_locate", kind, key)), Sense::click()).on_hover_text(tip));
     let hovered = label_resp.hovered()
         || new_resp.hovered()
         || close_resp.as_ref().is_some_and(|r| r.hovered())
-        || fav_resp.as_ref().is_some_and(|r| r.hovered());
+        || fav_resp.as_ref().is_some_and(|r| r.hovered())
+        || locate_resp.as_ref().is_some_and(|r| r.hovered());
 
     let p = ui.painter();
     let name_color = font_color.unwrap_or(t.text);
@@ -1771,25 +2115,6 @@ fn file_row(
         p.rect_filled(Rect::from_min_size(rect.min, vec2(2.0, rect.height())), 0.0, t.accent);
     } else if hovered {
         p.rect_filled(rect, 4.0, t.hover);
-    }
-    if new_resp.is_pointer_button_down_on() {
-        p.rect_filled(new_rect, 4.0, t.pressed);
-    } else if new_resp.hovered() {
-        p.rect_filled(new_rect, 4.0, t.hover);
-    }
-    if let (Some(close_rect), Some(close_resp)) = (close_rect, close_resp.as_ref()) {
-        if close_resp.is_pointer_button_down_on() {
-            p.rect_filled(close_rect, 4.0, t.pressed);
-        } else if close_resp.hovered() {
-            p.rect_filled(close_rect, 4.0, t.danger.gamma_multiply(0.18));
-        }
-    }
-    if let (Some(fav_rect), Some(fav_resp)) = (fav_rect, fav_resp.as_ref()) {
-        if fav_resp.is_pointer_button_down_on() {
-            p.rect_filled(fav_rect, 4.0, t.pressed);
-        } else if fav_resp.hovered() {
-            p.rect_filled(fav_rect, 4.0, t.hover);
-        }
     }
 
     // Two lines of one item: the file name, then the directory indented under it in gray.
@@ -1818,56 +2143,58 @@ fn file_row(
         clip.galley(pos2(label_left + DIR_INDENT, top + name_h + gap), d, dim_color);
     }
 
-    // Small icon buttons (no text): the optional cross at the left, then the star and the window
-    // with a plus at the right.
-    let icon_color = |resp: &egui::Response, hot: Color32| {
-        if resp.hovered() || resp.has_focus() {
-            hot
+    // Icon buttons after the name, left to right: optional Close/Remove, optional favourite star,
+    // New window, optional Locate. They share the row's centre line, hover/pressed painting, focus
+    // ring and accessible name.
+    let icons = [
+        close_rect
+            .zip(close_resp.as_ref())
+            .map(|(rect, resp)| (rect, resp, close_tip.unwrap_or(""), RowGlyph::Close)),
+        fav_rect
+            .zip(fav_resp.as_ref())
+            .map(|(rect, resp)| (rect, resp, fav_tip.unwrap_or(""), RowGlyph::Star { favourited })),
+        Some((new_rect, &new_resp, new_tip, RowGlyph::NewWindow)),
+        locate_rect
+            .zip(locate_resp.as_ref())
+            .map(|(rect, resp)| (rect, resp, locate_tip.unwrap_or(""), RowGlyph::Locate)),
+    ];
+    for (rect, resp, tip, glyph) in icons.into_iter().flatten() {
+        if resp.is_pointer_button_down_on() {
+            p.rect_filled(rect, 4.0, t.pressed);
+        } else if resp.hovered() {
+            let hover = if matches!(glyph, RowGlyph::Close) { t.danger.gamma_multiply(0.18) } else { t.hover };
+            p.rect_filled(rect, 4.0, hover);
+        }
+        let color = if resp.hovered() || resp.has_focus() {
+            if matches!(glyph, RowGlyph::Close) { t.danger } else { hot_color }
         } else if active {
             name_color
         } else {
             dim_color
+        };
+        match glyph {
+            RowGlyph::Close => icons::paint(p, Rect::from_center_size(rect.center(), vec2(13.0, 13.0)), Icon::Close, color),
+            RowGlyph::Star { favourited } => {
+                icons::paint_star(p, Rect::from_center_size(rect.center(), vec2(14.0, 14.0)), color, favourited)
+            }
+            RowGlyph::NewWindow => icons::paint(p, Rect::from_center_size(rect.center(), vec2(15.0, 15.0)), Icon::NewWindow, color),
+            RowGlyph::Locate => icons::paint(p, Rect::from_center_size(rect.center(), vec2(15.0, 15.0)), Icon::OpenFolder, color),
         }
-    };
-    if let (Some(fav_rect), Some(fav_resp)) = (fav_rect, fav_resp.as_ref()) {
-        icons::paint_star(p, Rect::from_center_size(fav_rect.center(), vec2(14.0, 14.0)), icon_color(fav_resp, hot_color), favourited);
-    }
-    icons::paint(p, Rect::from_center_size(new_rect.center(), vec2(15.0, 15.0)), Icon::NewWindow, icon_color(&new_resp, hot_color));
-    if let (Some(close_rect), Some(close_resp)) = (close_rect, close_resp.as_ref()) {
-        icons::paint(p, Rect::from_center_size(close_rect.center(), vec2(13.0, 13.0)), Icon::Close, icon_color(close_resp, t.danger));
-    }
-
-    let focus = |rect: Rect, resp: &egui::Response| {
         if resp.has_focus() {
-            ui.painter().rect_stroke(rect.shrink(1.0), 4.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
+            p.rect_stroke(rect.shrink(1.0), 4.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
         }
-    };
-    focus(label_rect, &label_resp);
-    focus(new_rect, &new_resp);
-    if let (Some(close_rect), Some(close_resp)) = (close_rect, close_resp.as_ref()) {
-        focus(close_rect, close_resp);
-    }
-    if let (Some(fav_rect), Some(fav_resp)) = (fav_rect, fav_resp.as_ref()) {
-        focus(fav_rect, fav_resp);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
     }
 
+    if label_resp.has_focus() {
+        ui.painter().rect_stroke(label_rect.shrink(1.0), 4.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
+    }
     label_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, accessible));
-    new_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, new_tip));
-    if let Some(close_resp) = &close_resp {
-        close_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, close_tip.unwrap_or("")));
-    }
-    if let Some(fav_resp) = &fav_resp {
-        fav_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, fav_tip.unwrap_or("")));
-    }
-    for resp in [&label_resp, &new_resp] {
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-    }
-    for resp in [close_resp.as_ref(), fav_resp.as_ref()].into_iter().flatten() {
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
+    if label_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
     RowClicks {
@@ -1875,6 +2202,7 @@ fn file_row(
         new_window: new_resp.clicked(),
         close: close_resp.as_ref().is_some_and(|r| r.clicked()),
         favourite: fav_resp.as_ref().is_some_and(|r| r.clicked()),
+        locate: locate_resp.as_ref().is_some_and(|r| r.clicked()),
         hovered,
         rect: outer,
     }

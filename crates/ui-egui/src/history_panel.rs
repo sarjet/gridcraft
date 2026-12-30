@@ -434,6 +434,7 @@ pub fn show_content(app: &mut SheetApp, ui: &mut Ui) {
     let row_margin = app.file_list.formats().filespace.history;
     let mut close = false;
     let mut jump: Option<u64> = None;
+    let mut restore_md5: Option<String> = None;
     // One header row: title, the history search box, its clear button and the panel close
     // button. It sits at the same height as the file area's "Collapse file list" button.
             let search_hint = lang.tr("Search history");
@@ -493,9 +494,13 @@ pub fn show_content(app: &mut SheetApp, ui: &mut Ui) {
             // slice such as {CellText[0:7]} can be searched too).
             struct Prepared {
                 index: u64,
-                /// An earlier-session record from memory.yaml: view-only, drawn dimmed below the
-                /// live steps.
+                /// An earlier-session record from memory.yaml: drawn dimmed below the live steps.
                 archived: bool,
+                /// Whether clicking the row activates it: live steps, and archived rows with a
+                /// recorded document MD5 (whose rollback can be attempted).
+                clickable: bool,
+                /// For an archived row with a recorded MD5: the state to roll back to.
+                md5: Option<String>,
                 is_current: bool,
                 is_redo: bool,
                 badge: String,
@@ -551,6 +556,8 @@ pub fn show_content(app: &mut SheetApp, ui: &mut Ui) {
                 prepared.push(Prepared {
                     index,
                     archived: false,
+                    clickable: true,
+                    md5: None,
                     is_current,
                     is_redo,
                     badge: badge.to_string(),
@@ -562,12 +569,19 @@ pub fn show_content(app: &mut SheetApp, ui: &mut Ui) {
                 });
             }
             // The active file's earlier-session records (memory.yaml `operations`) follow the
-            // live steps, newest first, as view-only rows.
+            // live steps, newest first. Records with a recorded document MD5 can be clicked to
+            // roll back to that state; old records without one stay view-only.
             let archive = app.operation_archive_for_active();
             let archive_count = archive.len();
             for (i, step) in archive.iter().enumerate() {
                 let label = step.get("label").and_then(Json::as_str).unwrap_or("");
                 let ops: Vec<Json> = step.get("ops").and_then(Json::as_array).cloned().unwrap_or_default();
+                let md5 = step
+                    .get("md5")
+                    .and_then(Json::as_str)
+                    .filter(|m| crate::file_sidebar::is_md5_hex(m))
+                    .map(str::to_string);
+                let clickable = md5.is_some();
                 let all_lines = op_lines(app, &t, &ops, dark);
                 let mut lines: Vec<Line> = all_lines.iter().take(MAX_LINES).cloned().collect();
                 let hidden = all_lines.len().saturating_sub(lines.len());
@@ -582,12 +596,18 @@ pub fn show_content(app: &mut SheetApp, ui: &mut Ui) {
                 ];
                 let header_text = line_text(&header_line);
                 let accessible = accessible_text(&header_text, &lines, "");
-                let tooltip = lang.tr("Saved operation record (view only)").to_string();
+                let tooltip = if clickable {
+                    lang.tr("Click to roll back to this recorded state (the document MD5 must match)").to_string()
+                } else {
+                    lang.tr("Saved operation record (view only)").to_string()
+                };
                 let data_text = serde_json::to_string(&ops).unwrap_or_default();
                 let haystack = format!("{accessible} {label} {data_text}").to_lowercase();
                 prepared.push(Prepared {
                     index: i as u64,
                     archived: true,
+                    clickable,
+                    md5,
                     is_current: false,
                     is_redo: false,
                     badge: String::new(),
@@ -665,15 +685,20 @@ pub fn show_content(app: &mut SheetApp, ui: &mut Ui) {
                         dark,
                         reveal_current && p.is_current,
                         p.archived,
+                        p.clickable,
                         row_margin,
                     );
-                    if !p.archived {
+                    if p.clickable {
                         row_ids.push(id);
                         if ui.memory(|m| m.has_focus(id)) {
                             focused_at = Some(row_ids.len() - 1);
                         }
                         if clicked {
-                            jump = Some(p.index);
+                            if p.archived {
+                                restore_md5 = p.md5.clone();
+                            } else {
+                                jump = Some(p.index);
+                            }
                         }
                     }
                 }
@@ -706,6 +731,11 @@ pub fn show_content(app: &mut SheetApp, ui: &mut Ui) {
     {
         app.alert(e);
     }
+    if let Some(md5) = restore_md5
+        && let Err(e) = app.run("ui.history.restore", serde_json::json!({"md5": md5}))
+    {
+        app.alert(e);
+    }
 }
 
 /// Draws one step row and reports whether it was clicked (or activated by Enter/Space).
@@ -724,6 +754,7 @@ fn history_row(
     dark: bool,
     reveal: bool,
     archived: bool,
+    clickable: bool,
     margin: RowMargin,
 ) -> bool {
     let t = Tokens::get(ui.ctx());
@@ -754,7 +785,7 @@ fn history_row(
         pos2(outer.left() + margin.left as f32, outer.top() + margin.top as f32),
         pos2(outer.right() - margin.right as f32, outer.bottom() - margin.bottom as f32),
     );
-    let resp = ui.interact(rect, id, if archived { Sense::hover() } else { Sense::click() });
+    let resp = ui.interact(rect, id, if clickable { Sense::click() } else { Sense::hover() });
     if reveal {
         // After a jump the history list scrolls the current row back into view ("visible focus").
         resp.scroll_to_me(None);
@@ -764,7 +795,7 @@ fn history_row(
     // steps are dimmed; hover/focus paints the hover tint.
     let bg = if current {
         t.accent.gamma_multiply(if dark { 0.30 } else { 0.16 })
-    } else if hot && !archived {
+    } else if hot && clickable {
         t.hover
     } else {
         Color32::TRANSPARENT
@@ -775,9 +806,9 @@ fn history_row(
     if current {
         ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(2.5, rect.height())), 0.0, t.accent);
     }
-    if resp.has_focus() && !archived {
+    if resp.has_focus() && clickable {
         ui.painter().rect_stroke(rect.shrink(0.5), 4.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
-    } else if resp.hovered() && !current && !archived {
+    } else if resp.hovered() && !current && clickable {
         ui.painter().rect_stroke(rect.shrink(0.5), 4.0, Stroke::new(1.0, t.ribbon_border), StrokeKind::Inside);
     }
     // Draw the galleys. Redo rows were laid out faded so they read as "not applied (yet)".
@@ -800,14 +831,14 @@ fn history_row(
         ui.painter().rect_filled(badge_rect, 3.0, t.accent.gamma_multiply(if current { 0.18 } else { 0.10 }));
         ui.painter().galley(pos2(badge_rect.left() + 4.0, badge_rect.top() + 1.0), galley, badge_color);
     }
-    if archived {
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, accessible));
-    } else {
+    if clickable {
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, accessible));
+    } else {
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, accessible));
     }
     let resp = resp.on_hover_text(tooltip);
-    if resp.hovered() && !archived {
+    if resp.hovered() && clickable {
         ui.ctx().set_cursor_icon(if current { CursorIcon::Default } else { CursorIcon::PointingHand });
     }
-    !archived && (resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))))
+    clickable && (resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))))
 }

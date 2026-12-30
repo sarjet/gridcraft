@@ -513,6 +513,7 @@ impl SheetApp {
                 let Some(path) = p.get("path").and_then(Json::as_str) else { return Some(Err("missing `path`".into())) };
                 Ok(self.file_list_remove_favourite(path))
             }
+            "ui.fileList.locate" => self.file_list_locate(p.get("path").and_then(Json::as_str)),
             "ui.fileList.toggle" => Ok(self.file_list_toggle(p.get("collapsed").and_then(Json::as_bool))),
             "ui.fileList.reloadConfig" => {
                 self.reload_file_memory_settings();
@@ -527,6 +528,12 @@ impl SheetApp {
                     return Some(Err("missing `step` (0 is the initial state)".into()));
                 };
                 self.history_go(step)
+            }
+            "ui.history.restore" => {
+                let Some(md5) = p.get("md5").and_then(Json::as_str) else {
+                    return Some(Err("missing `md5` (the recorded document MD5 of an earlier step)".into()));
+                };
+                self.history_restore(md5)
             }
             "ui.dialog" => {
                 let name = p.get("name").and_then(Json::as_str).unwrap_or("");

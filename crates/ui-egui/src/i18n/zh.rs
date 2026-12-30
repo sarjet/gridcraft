@@ -405,6 +405,7 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "No file history yet." => "暂无历史文件。",
         "Close {file}" => "关闭 {file}",
         "Open {file} in a new window" => "在新窗口中打开 {file}",
+        "Show {file} in File Explorer" => "在资源管理器中定位 {file}",
         "Remove {file} from history" => "从历史记录中移除 {file}",
         "More workbooks" => "更多工作簿",
         "More entries not shown" => "还有更多项未显示",
@@ -714,6 +715,7 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Earlier records" => "以往记录",
         "Recorded" => "已记录",
         "Saved operation record (view only)" => "已保存的操作记录（仅查看）",
+        "Click to roll back to this recorded state (the document MD5 must match)" => "点击回退到这一记录的状态（文档 MD5 需匹配）",
         // Operation history templates (display.history) and style/colour values.
         "Format [{style}]: {A} -> {B}" => "格式[{style}]: {A} -> {B}",
         "{src}: ✔️Foreground Color {A} -> {B}" => "{src}: ✔️前景颜色{A} -> {B}",

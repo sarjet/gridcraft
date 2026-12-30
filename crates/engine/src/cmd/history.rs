@@ -11,13 +11,14 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, split_areas, split_sheet};
-use gridcraft_model::{BorderLine, BorderStyle, Cell, HAlign, PatternType, Sheet, Style, Theme, Underline, VAlign, VertAlign, Workbook};
+use gridcraft_model::{BorderLine, BorderStyle, Cell, HAlign, PatternType, Sheet, SheetUid, Style, Theme, Underline, VAlign, VertAlign, Workbook};
 use serde_json::{Value as Json, json};
 
-use super::{parse_lines, u32_param};
-use crate::{DocState, HistoryHint, Session};
+use super::{bad, parse_lines, str_param, u32_param};
+use crate::{DocState, EngineError, HistoryHint, Session};
 
 /// Longest cell text kept in an op's before/after and display strings; longer text ends in an ellipsis.
 const MAX_TEXT: usize = 200;
@@ -1098,6 +1099,72 @@ fn clear_formats_like(ops: Vec<Json>, before: &Workbook, active: &str) -> Vec<Js
     out
 }
 
+/// `history.restore`: replace the active workbook with a recorded GridCraft JSON snapshot (from
+/// `io::snapshot_bytes`), kept as one undoable history step. The window's path, saved baseline,
+/// sheet identities, active sheet and selection stay where they are; the restored content becomes
+/// dirty unless it equals the saved workbook. The UI checks the recorded document MD5 before
+/// calling this; automation can pass any snapshot.
+pub(crate) fn restore(s: &mut Session, p: &Json) -> crate::Result<Json> {
+    let Some(encoded) = str_param(p, "snapshot") else {
+        return Err(bad("history.restore", "missing `snapshot` (base64 of a recorded GridCraft JSON snapshot)"));
+    };
+    let Some(bytes) = crate::io::base64_decode(encoded) else {
+        return Err(bad("history.restore", "`snapshot` is not valid base64"));
+    };
+    let (mut wb, warnings) = crate::io::open_bytes("Snapshot.json", &bytes)?;
+    let index = s.active_index();
+    let region = s.region();
+    let (old_active, old_active_name, old_uids, mut selection, mut sheet_selections, source_dir, source_path) = {
+        let old = s.docs.get(index).ok_or(EngineError::NoDocument)?;
+        let active = old.wb.active_sheet();
+        let active_name = old.wb.sheet(active).map(|sh| sh.name.clone());
+        let uids: HashMap<String, SheetUid> = old.wb.sheets.iter().map(|sh| (sh.name.to_ascii_lowercase(), sh.uid)).collect();
+        (
+            active,
+            active_name,
+            uids,
+            old.selection.clone(),
+            old.sheet_selections.clone(),
+            old.wb.source_dir.clone(),
+            old.wb.source_path.clone(),
+        )
+    };
+    let active = if old_active < wb.sheets.len() {
+        old_active
+    } else {
+        old_active_name.as_deref().and_then(|name| wb.sheet_index(name)).unwrap_or_default()
+    };
+    for sh in &mut wb.sheets {
+        if let Some(uid) = old_uids.get(&sh.name.to_ascii_lowercase()) {
+            Arc::make_mut(sh).uid = *uid;
+        }
+    }
+    wb.set_active_sheet(active);
+    wb.region = region;
+    wb.source_dir = source_dir;
+    wb.source_path = source_path;
+    if let Some(sh) = wb.sheet(active) {
+        selection.expand_merges(sh);
+    }
+    sheet_selections.resize(wb.sheets.len(), crate::Selection::default());
+    if let Some(slot) = sheet_selections.get_mut(active) {
+        *slot = selection.clone();
+    }
+    let wb = Arc::new(wb);
+    let d = s.doc_mut()?;
+    d.wb = wb;
+    d.selection = selection;
+    d.sheet_selections = sheet_selections;
+    d.touched = None;
+    d.edits = None;
+    d.calc.rebuild(&d.wb);
+    Ok(json!({
+        "sheets": d.wb.sheets.iter().map(|sh| sh.name.clone()).collect::<Vec<_>>(),
+        "dirty": d.is_dirty(),
+        "warnings": warnings,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1826,5 +1893,55 @@ mod tests {
         assert_eq!(steps["position"], 1);
         assert_eq!(s.execute("history.list", json!({})).unwrap(), list);
         assert!(s.execute("history.steps", json!([1, 2])).is_ok(), "a query accepts any params");
+    }
+
+    #[test]
+    fn snapshot_md5_survives_save_and_restore_is_one_undoable_step() {
+        let dir = std::env::temp_dir().join(format!("gridcraft-history-snapshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("book.xlsx");
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("cell.set", json!({"cell": "A1", "input": "v1"})).unwrap();
+        s.execute("range.setValues", json!({"range": "B1", "values": [["x", 2.5, "=A1&\"!\""]]})).unwrap();
+        s.execute("home.bold", json!({"range": "A1:B1", "on": true})).unwrap();
+        let wb = s.doc().unwrap().wb.clone();
+        let bytes = crate::io::snapshot_bytes(&wb).unwrap();
+        let md5 = crate::io::md5_hex(&bytes);
+        assert_eq!(md5.len(), 32, "MD5 is 32 lowercase hex characters");
+        assert_eq!(md5, crate::io::snapshot_md5(&wb).unwrap());
+
+        // Saving to xlsx and reopening the file gives the same recorded document MD5.
+        s.execute("file.saveAs", json!({"path": path.to_str().unwrap()})).unwrap();
+        let mut s2 = Session::new();
+        s2.execute("file.open", json!({"path": path.to_str().unwrap()})).unwrap();
+        let reopened = s2.doc().unwrap().wb.clone();
+        assert_eq!(md5, crate::io::snapshot_md5(&reopened).unwrap(), "xlsx save + reopen keeps the canonical document MD5");
+
+        // Restoring the snapshot is one undoable step and keeps the file/path/title.
+        s2.execute("cell.set", json!({"cell": "A1", "input": "changed"})).unwrap();
+        let b64 = crate::io::base64_encode(&bytes);
+        let r = s2.execute("history.restore", json!({"snapshot": b64})).unwrap();
+        assert_eq!(r["sheets"], json!(["Sheet1"]));
+        assert_eq!(r["dirty"], true, "the restored state differs from the saved file");
+        let a1 = |s: &Session| match s.doc().unwrap().wb.sheet(0).unwrap().value(CellRef::parse("A1").unwrap()) {
+            Value::Text(t) => t.to_string(),
+            other => panic!("A1 is {other:?}"),
+        };
+        assert_eq!(a1(&s2), "v1");
+        assert_eq!(s2.doc().unwrap().path.as_deref(), Some(path.to_str().unwrap()));
+        assert_eq!(s2.doc().unwrap().undo.len(), 2, "the restore is a history step after the edit");
+        assert_eq!(s2.doc().unwrap().redo.len(), 0);
+        s2.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(a1(&s2), "changed", "Undo returns to the state before the rollback");
+        s2.execute("edit.redo", json!({})).unwrap();
+        assert_eq!(a1(&s2), "v1", "Redo restores the recorded state again");
+
+        // Malformed requests are refused without changing the workbook.
+        assert!(s2.execute("history.restore", json!({})).is_err());
+        assert!(s2.execute("history.restore", json!({"snapshot": "not base64!!"})).is_err());
+        assert_eq!(a1(&s2), "v1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

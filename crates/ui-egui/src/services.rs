@@ -2,6 +2,7 @@ use super::printing;
 
 type PickSave = Box<dyn Fn(&str) -> Option<String>>;
 type OpenUrl = Box<dyn Fn(&str)>;
+type RevealFile = Box<dyn Fn(&str) -> Result<(), String>>;
 type CopyHtml = Box<dyn FnMut(&str, &str) -> Result<(), String>>;
 type Download = Box<dyn Fn(&str, &[u8])>;
 type PrintPdf = Box<dyn Fn(&[u8])>;
@@ -37,6 +38,11 @@ pub struct Services {
     /// Read the picture on the system clipboard for the ribbon and menu Paste commands when it
     /// holds no text (Cmd/Ctrl+V gets it from egui's `Event::PasteImage`).
     pub paste_image: Option<Box<dyn FnMut() -> Option<image::RgbaImage>>>,
+    /// Show a file in the system file manager, selecting it where the platform supports it
+    /// (the file list's Locate button and `ui.fileList.locate`). `None` uses the built-in
+    /// platform launcher (Explorer on Windows, Finder on macOS, the parent folder with
+    /// `xdg-open` elsewhere); tests inject a recorder so no real window opens.
+    pub reveal_file: Option<RevealFile>,
     /// Web: deliver a file to the user (name, bytes).
     pub download: Option<Download>,
     /// Hosted web: deliver a workbook from an explicit Save As. Otherwise use `download`.

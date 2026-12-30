@@ -265,30 +265,33 @@ fn items_put_the_directory_under_the_name_in_gray_and_group_same_directories() {
     let row_gamma = h.get_by_role_and_label(Role::Button, &label(&gamma)).rect();
     assert!(row_beta.bottom() <= row_gamma.top() + 0.5, "gamma (another directory) follows the def group");
 
-    // Row controls read left to right: Close, the file name/path area, the favourite star, then
-    // New window at the right edge.
+    assert_open_row_control_order(&h, row_alpha, edge);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The controls of a file-backed open row read, left to right: the file name/path, Close, the
+/// favourite star, New window, Locate; all icon buttons share the row's centre line and are small.
+fn assert_open_row_control_order(h: &Harness, row_alpha: Rect, edge: f32) {
     let close_button = h.get_by_role_and_label(Role::Button, "Close alpha.xlsx").rect();
     let fav_button = h.get_by_role_and_label(Role::Button, "Add alpha.xlsx to favourites").rect();
     let new_button = h.get_by_role_and_label(Role::Button, "Open alpha.xlsx in a new window").rect();
-    let row_entire = close_button.union(row_alpha).union(fav_button).union(new_button);
-    assert!(close_button.left() < row_alpha.left(), "the close icon is at the left of the name area: {close_button:?} vs {row_alpha:?}");
-    assert!(close_button.right() <= row_alpha.left() + 0.5, "the name area starts right of the close icon");
-    assert!(row_alpha.right() <= fav_button.left() + 0.5, "the favourite star is right of the name area");
+    let locate_button = h.get_by_role_and_label(Role::Button, "Show alpha.xlsx in File Explorer").rect();
+    let row_entire = row_alpha.union(close_button).union(fav_button).union(new_button).union(locate_button);
+    assert!(row_alpha.left() < close_button.left(), "the close icon is right of the name area: {row_alpha:?} vs {close_button:?}");
+    assert!(row_alpha.right() <= close_button.left() + 0.5, "the name area ends before the close icon");
+    assert!(close_button.right() <= fav_button.left() + 0.5, "the favourite star is right of the close icon");
     assert!(fav_button.right() <= new_button.left() + 0.5, "the new-window button is right of the favourite star");
-    assert!(new_button.right() < edge, "the new-window button is at the item's right edge, before the sheet");
-    assert!((new_button.center().y - close_button.center().y).abs() <= 0.5, "both icons share the row's centre line");
-    assert!((fav_button.center().y - close_button.center().y).abs() <= 0.5, "the star shares the row's centre line");
+    assert!(new_button.right() <= locate_button.left() + 0.5, "Locate is right of the new-window button");
+    assert!(locate_button.right() < edge, "Locate is at the item's right edge, before the sheet");
+    for (name, rect) in [("close", close_button), ("favourite", fav_button), ("new window", new_button), ("locate", locate_button)] {
+        assert!((rect.center().y - close_button.center().y).abs() <= 0.5, "the {name} icon shares the row's centre line: {rect:?}");
+        assert!(rect.width() <= 28.0 && rect.height() <= 28.0, "the {name} button is small: {rect:?}");
+        assert!(rect.right() <= row_entire.right());
+    }
     assert!(row_entire.height() <= 50.0, "the buttons belong to the two-line item: {row_entire:?}");
-    assert!(new_button.width() <= 28.0 && close_button.width() <= 28.0 && fav_button.width() <= 28.0, "the icon buttons are small: {new_button:?} {close_button:?}");
-    assert!(new_button.right() <= row_entire.right() && close_button.right() <= row_entire.right());
-    assert!(paths_in(&h, new_button) >= 3, "the new-window button paints its window-and-plus icon: {}", paths_in(&h, new_button));
-    assert!(paths_in(&h, close_button) >= 2, "the close button paints a cross icon: {}", paths_in(&h, close_button));
-    assert!(
-        h.output().shapes.iter().all(|s| !matches!(&s.shape, Shape::Text(t) if t.galley.text() == "[x]")),
-        "no [x] text is drawn for the close control"
-    );
-
-    let _ = std::fs::remove_dir_all(&root);
+    assert!(paths_in(h, new_button) >= 3, "the new-window button paints its window-and-plus icon: {}", paths_in(h, new_button));
+    assert!(paths_in(h, close_button) >= 2, "the close button paints a cross icon: {}", paths_in(h, close_button));
+    assert!(paths_in(h, locate_button) >= 2, "the locate button paints a folder icon: {}", paths_in(h, locate_button));
 }
 
 #[test]
@@ -1467,23 +1470,94 @@ fn editing_setting_yaml_is_read_again_on_the_next_file_open() {
 }
 
 #[test]
-fn favourite_rows_read_path_then_unfavourite_then_new_window() {
+fn favourite_rows_read_path_then_unfavourite_new_window_and_locate() {
     let (h, dir, alpha_label, _beta_label, gamma_label) = file_area_harness("favourite-order");
     // The favourite row (gamma) has no close/remove button: the path opens the file, then the
-    // controls are Unfavourite and New window, left to right.
+    // controls are Unfavourite, New window and Locate, left to right.
     let row = h.get_by_role_and_label(Role::Button, &gamma_label).rect();
     let unfav = h.get_by_role_and_label(Role::Button, "Remove gamma.xlsx from favourites").rect();
     let new_button = h.get_by_role_and_label(Role::Button, "Open gamma.xlsx in a new window").rect();
+    let locate = h.get_by_role_and_label(Role::Button, "Show gamma.xlsx in File Explorer").rect();
     let edge = h.state().grid.rect.expect("the sheet is drawn").left();
     assert!(row.right() <= unfav.left() + 0.5, "the favourite path/name area is left of Unfavourite: {row:?} vs {unfav:?}");
     assert!(unfav.right() <= new_button.left() + 0.5, "Unfavourite is left of New window: {unfav:?} vs {new_button:?}");
-    assert!(new_button.right() < edge, "New window is the rightmost control, before the sheet");
+    assert!(new_button.right() <= locate.left() + 0.5, "Locate is right of New window: {new_button:?} vs {locate:?}");
+    assert!(locate.right() < edge, "Locate is the rightmost control, before the sheet");
+    assert!((locate.center().y - new_button.center().y).abs() <= 0.5, "the Locate icon shares the row's centre line");
     assert!(h.query_by_role_and_label(Role::Button, "Close gamma.xlsx").is_none(), "a favourite row has no close button");
     assert!(h.query_by_role_and_label(Role::Button, "Remove gamma.xlsx from history").is_none(), "a favourite row has no history-remove button");
-    // The open row above still reads Close, name, star, New window.
+    // The open row above reads name, Close, star, New window, Locate.
     let open_close = h.get_by_role_and_label(Role::Button, "Close alpha.xlsx").rect();
     let open_label = h.get_by_role_and_label(Role::Button, &alpha_label).rect();
-    assert!(open_close.right() <= open_label.left() + 0.5, "open rows keep Close at the left of the name");
+    let open_fav = h.get_by_role_and_label(Role::Button, "Add alpha.xlsx to favourites").rect();
+    assert!(open_label.right() <= open_close.left() + 0.5, "open rows put Close right of the name");
+    assert!(open_close.right() <= open_fav.left() + 0.5, "the star follows Close on open rows");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn locate_buttons_and_command_reveal_the_file_in_the_file_manager() {
+    let dir = temp_dir("locate");
+    let alpha = dir.join("alpha.xlsx");
+    let beta = dir.join("beta.xlsx");
+    let gamma = dir.join("gamma.xlsx");
+    write_book(&alpha);
+    write_book(&beta);
+    write_book(&gamma);
+    std::fs::write(
+        dir.join("memory.yaml"),
+        file_memory::render_memory(&Memory {
+            history: vec![beta.to_string_lossy().into_owned()],
+            favourite: vec![gamma.to_string_lossy().into_owned()],
+            ..Memory::default()
+        }),
+    )
+    .unwrap();
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = calls.clone();
+    let services = Services {
+        reveal_file: Some(Box::new(move |path: &str| {
+            log.lock().unwrap().push(path.to_string());
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let mut session = Session::new();
+    session.new_workbook();
+    let mut app = prepare(SheetApp::new(session, services));
+    app.attach_file_memory(dir.clone());
+    let mut h = harness_with(builder().with_size(vec2(1280.0, 820.0)), app, 4);
+    h.state_mut().open_path(alpha.to_str().unwrap());
+    h.run_steps(4);
+    let key = |p: &Path| file_memory::path_key(p.to_str().unwrap());
+
+    // Open, history and favourite rows each have a Locate button that asks the host to reveal
+    // that row's file.
+    for label in ["Show alpha.xlsx in File Explorer", "Show beta.xlsx in File Explorer", "Show gamma.xlsx in File Explorer"] {
+        h.get_by_role_and_label(Role::Button, label).click();
+        h.run_steps(2);
+    }
+    let keys: Vec<String> = calls.lock().unwrap().iter().map(|p| file_memory::path_key(p)).collect();
+    assert_eq!(keys, [key(&alpha), key(&beta), key(&gamma)], "each row's Locate button reveals that row's file");
+
+    // `ui.fileList.locate {path}` and the no-path form (active workbook's file).
+    let r = h.state_mut().run("ui.fileList.locate", serde_json::json!({"path": gamma.to_str().unwrap()})).unwrap();
+    assert_eq!(file_memory::path_key(r["path"].as_str().unwrap()), key(&gamma));
+    assert_eq!(file_memory::path_key(r["dir"].as_str().unwrap()), key(&dir));
+    h.state_mut().run("ui.fileList.locate", serde_json::json!({})).unwrap();
+    let called = calls.lock().unwrap().clone();
+    assert_eq!(called.len(), 5);
+    assert_eq!(file_memory::path_key(called[4].as_str()), key(&alpha), "no path locates the active workbook's file");
+
+    // A missing file is refused before reaching the host; an untitled workbook has no file.
+    let missing = dir.join("missing.xlsx");
+    let err = h.state_mut().run("ui.fileList.locate", serde_json::json!({"path": missing.to_str().unwrap()})).unwrap_err();
+    assert!(err.contains("does not exist"), "{err}");
+    h.state_mut().session.new_workbook();
+    h.run_steps(2);
+    let err = h.state_mut().run("ui.fileList.locate", serde_json::json!({})).unwrap_err();
+    assert!(err.contains("no save path"), "{err}");
+    assert_eq!(calls.lock().unwrap().len(), 5, "refused locates never reach the file manager");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
